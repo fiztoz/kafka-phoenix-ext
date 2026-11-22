@@ -115,6 +115,8 @@ service principal only need their own broker list.
 | `BASE_PATH` | no | `/kafka` | must equal the chart `path` value |
 | `LISTEN_ADDR` | no | `:8080` | non-root ports only in the container |
 | `UI_TOKEN` | no | — | optional bearer auth for dashboard/APIs (health stays open) |
+| `PHOENIX_IDENTITY_SECRET` | no | empty | HS256 secret (≥ 32 bytes) shared with the Phoenix extension gateway; verifies `X-Phoenix-Identity` on `/api/v1` and `/mcp`. Empty refuses that header. See [API & MCP](#api--mcp) |
+| `PHOENIX_EXTENSION_ID` | no | `kafka-phoenix-ext` | the `aud` the gateway must sign for: this extension's id in Phoenix's catalog |
 | `LOG_LEVEL` | no | `info` | slog level |
 
 `KAFKA_SASL_*`, `KAFKA_TLS_*`, `KAFKA_TOPIC_FILTER` and
@@ -268,6 +270,8 @@ For production access, set `UI_TOKEN` through a Secret reference and use the
 same token in the Phoenix extension integration. Without it, dashboards,
 APIs, and threshold mutations are open. Health endpoints remain unauthenticated
 by design; restrict their exposure with your Ingress/firewall policy.
+`PHOENIX_IDENTITY_SECRET` is a separate, optional credential that only affects
+`/api/v1` and `/mcp`; see [API & MCP](#api--mcp).
 
 If both clusters really share a principal, use shared
 `KAFKA_SASL_USERNAME`/`KAFKA_SASL_PASSWORD` Secret references instead of
@@ -391,6 +395,151 @@ stored rows**. Startup refuses a configuration that omits `default` while
 that scope still has state or thresholds, rather than silently disabling
 those settings. Fresh databases may use arbitrary valid cluster ids. Renaming
 a populated cluster is not an automatic operation; retain its existing id.
+
+## API & MCP
+
+A versioned API plus MCP tools, mostly read-only, all served from the poller
+snapshot and its store: no caller request reaches Kafka. The legacy
+`/api/topics`, `/api/topics/{topic}` and `/api/brokers` JSON routes are
+unchanged; `/api/v1` and `/mcp` are the stable surface the Phoenix extension
+gateway will call. Health endpoints stay open in every mode.
+
+### Who may call
+
+| Mode | Configured by | Caller sends | Scopes |
+|---|---|---|---|
+| Gateway identity | `PHOENIX_IDENTITY_SECRET` (≥ 32 bytes) | `X-Phoenix-Identity: <HS256 JWT>` minted by the gateway | whatever the token's `scope` claim grants — `read`, `write`, or both |
+| UI token | `UI_TOKEN` | `Authorization: Bearer <UI_TOKEN>`, or the `kafka_ui_session` cookie | `read` and `write` (this token is the instance's admin credential) |
+| Open | neither variable set | nothing | `read` |
+
+Resolved per request, in that order:
+
+1. `X-Phoenix-Identity` present → it must verify against
+   `PHOENIX_IDENTITY_SECRET`, and its `scope` claim becomes the caller's
+   scopes. A bad header, or one arriving while no secret is set, is `401`
+   with `WWW-Authenticate: Bearer realm="kafka-phoenix-ext"`.
+2. `UI_TOKEN` set → `Authorization: Bearer` or the `kafka_ui_session` cookie.
+3. Neither configured → open `read`, like `/api/topics`.
+
+A missing or insufficient scope is `403` `missing scope: <scope>`. Query
+parameters (`?ui_token=…`) are accepted by the UI pages, not by `/api/v1` or
+`/mcp`. If only `PHOENIX_IDENTITY_SECRET` is set, direct calls that do not
+come through the gateway are refused.
+
+The identity token is a compact HS256 JWT that the gateway signs per request:
+`iss=uptime-phoenix`, `aud=PHOENIX_EXTENSION_ID`, `sub` (Phoenix user id),
+optional `name`/`kind`, `scope` (space-separated, extension-local), `iat` and
+`exp`. `exp − iat` must be at most 5 minutes and 30 s of clock skew is
+tolerated; only HS256 is accepted. The gateway itself — with per-user and
+per-extension grants that only admins can give — is a proposal, not shipped
+Phoenix code: [uptime-phoenix#188](https://github.com/fiztoz/uptime-phoenix/issues/188).
+
+### Endpoints
+
+`{base}` is your `BASE_PATH` (`/kafka` by default) and `{cluster}` is a
+configured id from `KAFKA_CLUSTERS`, not Kafka's reported `cluster_id`.
+
+| Route | Scope | Returns |
+|---|---|---|
+| `GET {base}/api/v1/whoami` | read | the resolved caller: `subject`, `name`, `kind`, `scopes` |
+| `GET {base}/api/v1/clusters` | read | every configured cluster: poll health, total bytes, topic counts, confirmed alarm roll-ups, `stale_after_seconds` |
+| `GET {base}/api/v1/c/{cluster}` | read | that cluster's report — the same shape as `{base}/api/topics` |
+| `GET {base}/api/v1/c/{cluster}/topics` | read | topic list; query `sort` (`name`·`size`·`growth`·`skew`·`hours_to_limit`, default `size`), `prefix`, `confirmed_over=true`, `growth_confirmed=true`, `replica_issue=true`, `stale=true`, `limit` (1–1000, default 50). `total`/`truncated` tell a short page from a cut one |
+| `GET {base}/api/v1/c/{cluster}/topics/{topic}` | read | one topic with its thresholds, alarm state and per-partition sizes, leaders and ISR (`404` when unknown) |
+| `GET {base}/api/v1/c/{cluster}/brokers` | read | per-broker bytes, leader partitions, share of cluster bytes, confirmed disk skew |
+| `POST {base}/api/v1/c/{cluster}/thresholds` | write | set/replace a topic's threshold bundle: `{topic, threshold_bytes, warn_bytes?, growth_bytes_per_hour?}`; echoes the saved bundle |
+| `DELETE {base}/api/v1/c/{cluster}/thresholds/{topic}` | write | remove that bundle (`204`; a missing row is not an error) |
+| `GET/POST/DELETE {base}/mcp` | read, write per tool | MCP over Streamable HTTP |
+
+An unknown cluster is `404` on every cluster-scoped route. On the threshold
+routes a failed validation is `400` and a store failure is `500 store error`.
+`warn_bytes` must be below `threshold_bytes`; the growth threshold is optional.
+
+### MCP
+
+Built on the official Go SDK (`github.com/modelcontextprotocol/go-sdk`). It
+runs stateless over Streamable HTTP with JSON responses: one POST per message
+and no `Mcp-Session-Id`, so any replica answers and the gateway needs no
+affinity. `GET`/`DELETE` answer `405`, cross-site browser POSTs `403`, and
+request bodies are capped at 1 MiB. Each request gets its own server holding
+only the tools the caller's scopes allow, so `tools/list` and `tools/call`
+cannot disagree, and arguments are validated against the input schema (enums,
+bounds, no unknown fields) before a handler runs. Every `tools/call` is logged
+with the caller's subject and duration — never a credential.
+
+| Tool | Scope | Arguments |
+|---|---|---|
+| `kafka_clusters_summary` | read | — |
+| `kafka_list_topics` | read | `cluster` (required), `sort`, `prefix`, `confirmed_over_only`, `growth_confirmed_only`, `replica_issue_only`, `stale_only`, `limit` (default 50) |
+| `kafka_get_topic` | read | `cluster`, `topic` |
+| `kafka_broker_health` | read | `cluster` |
+| `kafka_set_threshold` | write | `cluster`, `topic`, `threshold_bytes`, `warn_bytes`, `growth_bytes_per_hour` |
+| `kafka_delete_threshold` | write | `cluster`, `topic` |
+
+The `initialize` instructions carry the semantics that are easy to get wrong:
+`storage_bytes` counts every replica copy; `growth_per_hour` is a short window
+kept in memory that resets on restart and stays `0` until two samples exist;
+`hours_to_limit` is a forecast and is `null` when not applicable;
+`poll_ok=false` means the numbers are the last good poll; `confirmed_*` flags
+need two consecutive polls; `cluster` is the configured id, not Kafka's
+`cluster_id`.
+
+### Client setup
+
+`$UI_TOKEN` and `$PHOENIX_API_KEY` below are placeholders for values from your
+own secret store; no credential is stored in this repository.
+
+```bash
+# Open instance (no identity secret, no UI_TOKEN).
+curl -s http://localhost:8080/kafka/api/v1/whoami
+curl -s "http://localhost:8080/kafka/api/v1/c/harbor/topics?sort=hours_to_limit&limit=10"
+
+# UI_TOKEN configured: the same token also drives the dashboard and legacy APIs.
+curl -s -H "Authorization: Bearer $UI_TOKEN" \
+  http://localhost:8080/kafka/api/v1/c/harbor/brokers
+
+# Write scope: replace a threshold bundle.
+curl -s -X POST -H "Authorization: Bearer $UI_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"topic":"orders","threshold_bytes":1000000000,"warn_bytes":800000000}' \
+  http://localhost:8080/kafka/api/v1/c/harbor/thresholds
+```
+
+MCP, directly against the extension until the gateway ships:
+
+```bash
+claude mcp add --transport http kafka http://localhost:8080/kafka/mcp \
+  --header "Authorization: Bearer $UI_TOKEN"
+```
+
+Once the gateway is part of Phoenix, point the same client at the extension
+through it instead. The gateway injects the identity token, so the client
+presents the Phoenix API key rather than the extension's UI token:
+
+```bash
+claude mcp add --transport http kafka \
+  https://phoenix.example.com/api/extensions/kafka-phoenix-ext/call/mcp \
+  --header "Authorization: ApiKey $PHOENIX_API_KEY"
+```
+
+`phoenix.example.com` is a placeholder, and that
+`/api/extensions/<id>/call/mcp` route does not exist yet: it depends on the
+open gateway proposal
+[uptime-phoenix#188](https://github.com/fiztoz/uptime-phoenix/issues/188).
+
+### Security notes
+
+- A present but invalid identity header is always `401`; it never falls back
+  to `UI_TOKEN`, to a session cookie or to anonymous access.
+- With `PHOENIX_IDENTITY_SECRET` empty that header is refused, so an
+  identity-only deployment cannot be reached except through the gateway.
+- Write operations (the two threshold routes and `kafka_set_threshold` /
+  `kafka_delete_threshold`) need scope `write`; a read-only identity token is
+  refused with `403`.
+- Health endpoints are unaffected by any of this and stay open; restrict
+  their exposure with Ingress/firewall policy where you need to.
+- No secret value is logged, returned to a client, rendered into a page or
+  embedded in this repository.
 
 ## Database
 

@@ -76,7 +76,14 @@ type Config struct {
 	DatabaseEngine string // mariadb | sqlite; inferred when empty
 	BasePath       string
 	UIToken        string
-	LogLevel       string
+	// PhoenixIdentitySecret verifies the X-Phoenix-Identity JWT the Phoenix
+	// extension gateway signs per proxied request (HS256, >= 32 bytes). Empty
+	// refuses the header; /api/v1 and /mcp then fall back to UI_TOKEN.
+	PhoenixIdentitySecret string
+	// PhoenixExtensionID is the aud claim the gateway must sign for: this
+	// extension's id in Phoenix's extension catalog.
+	PhoenixExtensionID string
+	LogLevel           string
 }
 
 // Lookup returns the cluster with the given id.
@@ -118,7 +125,14 @@ type envSurface struct {
 	DatabaseEngine string `env:"DATABASE_ENGINE"`       // mariadb | sqlite; inferred when empty
 	BasePath       string `env:"BASE_PATH" envDefault:"/kafka"`
 	UIToken        string `env:"UI_TOKEN"`
-	LogLevel       string `env:"LOG_LEVEL" envDefault:"info"`
+	// PhoenixIdentitySecret verifies the X-Phoenix-Identity JWT the Phoenix
+	// extension gateway signs per proxied request (HS256, >= 32 bytes). Empty
+	// refuses the header; /api/v1 and /mcp then fall back to UI_TOKEN.
+	PhoenixIdentitySecret string `env:"PHOENIX_IDENTITY_SECRET"`
+	// PhoenixExtensionID is the aud claim the gateway must sign for: this
+	// extension's id in Phoenix's extension catalog.
+	PhoenixExtensionID string `env:"PHOENIX_EXTENSION_ID" envDefault:"kafka-phoenix-ext"`
+	LogLevel           string `env:"LOG_LEVEL" envDefault:"info"`
 }
 
 // clusterEnv holds the KAFKA_<ID>_* overrides. Pointers and empty strings
@@ -148,15 +162,26 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		PollInterval:   raw.PollInterval,
-		KafkaTimeout:   raw.KafkaTimeout,
-		BrokerSkewPct:  raw.BrokerSkewPct,
-		BrokerMaxBytes: raw.BrokerMaxBytes,
-		ListenAddr:     strings.TrimSpace(raw.ListenAddr),
-		DatabaseDSN:    strings.TrimSpace(raw.DatabaseDSN),
-		DatabaseEngine: strings.ToLower(strings.TrimSpace(raw.DatabaseEngine)),
-		UIToken:        raw.UIToken,
-		LogLevel:       strings.TrimSpace(raw.LogLevel),
+		PollInterval:          raw.PollInterval,
+		KafkaTimeout:          raw.KafkaTimeout,
+		BrokerSkewPct:         raw.BrokerSkewPct,
+		BrokerMaxBytes:        raw.BrokerMaxBytes,
+		ListenAddr:            strings.TrimSpace(raw.ListenAddr),
+		DatabaseDSN:           strings.TrimSpace(raw.DatabaseDSN),
+		DatabaseEngine:        strings.ToLower(strings.TrimSpace(raw.DatabaseEngine)),
+		UIToken:               raw.UIToken,
+		PhoenixIdentitySecret: raw.PhoenixIdentitySecret,
+		LogLevel:              strings.TrimSpace(raw.LogLevel),
+	}
+
+	cfg.BasePath = normalizeBasePath(raw.BasePath)
+
+	if cfg.PhoenixIdentitySecret != "" && len(cfg.PhoenixIdentitySecret) < 32 {
+		return nil, fmt.Errorf("config: PHOENIX_IDENTITY_SECRET must be at least 32 bytes")
+	}
+	cfg.PhoenixExtensionID = strings.TrimSpace(raw.PhoenixExtensionID)
+	if cfg.PhoenixExtensionID == "" {
+		return nil, fmt.Errorf("config: PHOENIX_EXTENSION_ID must not be empty")
 	}
 
 	ids, err := parseClusterIDs(raw.ClusterList)
@@ -207,8 +232,6 @@ func Load() (*Config, error) {
 	if cfg.BrokerMaxBytes < 0 {
 		return nil, fmt.Errorf("config: KAFKA_BROKER_MAX_BYTES must be >= 0 (0 disables), got %d", cfg.BrokerMaxBytes)
 	}
-
-	cfg.BasePath = normalizeBasePath(raw.BasePath)
 
 	switch cfg.DatabaseEngine {
 	case "":

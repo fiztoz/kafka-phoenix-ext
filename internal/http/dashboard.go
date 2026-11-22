@@ -51,6 +51,29 @@ type pageData struct {
 	SkewHotID        int32
 	SkewShare        string // hottest broker's share, e.g. "64.2%"
 	TotalBrokerBytes int64
+
+	// API drives the "API & MCP" usage guide in the dashboard header.
+	API apiGuide
+}
+
+// apiGuide says which access paths the usage guide should document. It
+// records only whether a credential is configured, never its value: the guide
+// is served to anyone who can reach the dashboard.
+type apiGuide struct {
+	ExtensionID string // this extension's id in Phoenix's catalog
+	BasePath    string // extension root path ("/kafka"), NOT cluster-scoped
+	HasIdentity bool   // PHOENIX_IDENTITY_SECRET set: the gateway path works
+	HasUIToken  bool   // UI_TOKEN set: direct calls must carry it
+}
+
+// apiGuide reports the instance's access modes from server wiring alone.
+func (s *Server) apiGuide() apiGuide {
+	return apiGuide{
+		ExtensionID: s.deps.ExtensionID,
+		BasePath:    strings.TrimRight(s.deps.BasePath, "/"),
+		HasIdentity: s.deps.Identity != nil,
+		HasUIToken:  s.deps.UIToken != "",
+	}
 }
 
 // clusterBase is the URL prefix for one cluster's pages.
@@ -204,6 +227,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request, cluster
 	pd := s.dashboardData(cluster, snap)
 	pd.Sort = sortKey(r)
 	pd.Topics = sortTopics(pd.Topics, pd.Sort)
+	pd.API = s.apiGuide()
 	s.render(w, "dashboard.html", pd)
 }
 

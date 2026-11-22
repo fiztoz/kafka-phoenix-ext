@@ -12,14 +12,17 @@ import (
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"log/slog"
-	"math"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/fiztoz/kafka-phoenix-ext/internal/identity"
+	"github.com/fiztoz/kafka-phoenix-ext/internal/mcp"
+	"github.com/fiztoz/kafka-phoenix-ext/internal/ops"
 	"github.com/fiztoz/kafka-phoenix-ext/internal/poller"
 	"github.com/fiztoz/kafka-phoenix-ext/internal/store"
 )
@@ -54,9 +57,17 @@ func (s *Server) refreshThresholds(r *http.Request, cluster string) {
 type Deps struct {
 	BasePath string // e.g. "/kafka"; "/" for local dev
 	UIToken  string // empty = UI open (health is always open)
-	Clusters ClusterSource
-	Store    store.Store
-	Log      *slog.Logger
+	// Identity verifies X-Phoenix-Identity from the Phoenix extension
+	// gateway; nil means the header is refused (PHOENIX_IDENTITY_SECRET
+	// unset). See callerAuth.
+	Identity *identity.Verifier
+	Version  string // reported as MCP serverInfo.version
+	// ExtensionID is this extension's id in Phoenix's catalog; the usage
+	// guide builds the gateway URL from it.
+	ExtensionID string
+	Clusters    ClusterSource
+	Store       store.Store
+	Log         *slog.Logger
 	// LegacyCluster serves the unprefixed routes. Empty means the first
 	// configured cluster.
 	LegacyCluster string
@@ -67,6 +78,8 @@ type Server struct {
 	deps Deps
 	tmpl *template.Template
 	icon []byte
+	ops  *ops.Service
+	mcp  *mcp.Server
 }
 
 // New parses templates and builds the server.
@@ -101,7 +114,13 @@ func New(deps Deps) (*Server, error) {
 			deps.LegacyCluster = ids[0]
 		}
 	}
-	return &Server{deps: deps, tmpl: tmpl, icon: icon}, nil
+	svc := &ops.Service{Source: deps.Clusters, Store: deps.Store}
+	version := deps.Version
+	if version == "" {
+		version = "dev"
+	}
+	return &Server{deps: deps, tmpl: tmpl, icon: icon, ops: svc,
+		mcp: mcp.New(svc, deps.Log, "kafka-phoenix-ext", version)}, nil
 }
 
 // clusterHandler is a handler bound to one configured cluster id.
@@ -136,6 +155,29 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 	// Landing: the single cluster's dashboard, or the overview when several
 	// clusters are polled.
 	mux.HandleFunc("GET "+p+"/", s.securityHeaders(s.uiAuth(s.handleLanding)))
+
+	// Programmatic API and MCP: per-caller scopes (see callerAuth). These
+	// are registered under BASE_PATH and, like every route, at the root.
+	read := func(h http.HandlerFunc) http.HandlerFunc {
+		return s.securityHeaders(s.callerAuth(identity.ScopeRead, h))
+	}
+	write := func(h http.HandlerFunc) http.HandlerFunc {
+		return s.securityHeaders(s.callerAuth(identity.ScopeWrite, h))
+	}
+	mux.HandleFunc("GET "+p+"/api/v1/whoami", read(s.handleV1WhoAmI))
+	mux.HandleFunc("GET "+p+"/api/v1/clusters", read(s.handleV1Clusters))
+	mux.HandleFunc("GET "+p+"/api/v1/c/{cluster}", read(s.handleV1Cluster))
+	mux.HandleFunc("GET "+p+"/api/v1/c/{cluster}/topics", read(s.handleV1Topics))
+	mux.HandleFunc("GET "+p+"/api/v1/c/{cluster}/topics/{topic}", read(s.handleV1Topic))
+	mux.HandleFunc("GET "+p+"/api/v1/c/{cluster}/brokers", read(s.handleV1Brokers))
+	mux.HandleFunc("POST "+p+"/api/v1/c/{cluster}/thresholds", write(s.handleV1SetThreshold))
+	mux.HandleFunc("DELETE "+p+"/api/v1/c/{cluster}/thresholds/{topic}", write(s.handleV1DeleteThreshold))
+	// MCP checks per-tool scopes itself; callerAuth only requires a caller.
+	// GET/DELETE reach the handler so the SDK can answer the transport's 405.
+	mcpHandler := s.securityHeaders(s.callerAuth("", s.mcp.ServeHTTP))
+	for _, m := range []string{"POST", "GET", "DELETE"} {
+		mux.HandleFunc(m+" "+p+"/mcp", mcpHandler)
+	}
 
 	for _, id := range s.deps.Clusters.Clusters() {
 		cp := p + "/c/" + id
@@ -462,227 +504,51 @@ func (s *Server) handleIcon(w http.ResponseWriter, _ *http.Request) {
 
 // --- JSON API ---
 
-type apiTopic struct {
-	Name           string `json:"name"`
-	Partitions     int    `json:"partitions"`
-	Replicas       int    `json:"replicas"`
-	StorageBytes   int64  `json:"storage_bytes"`
-	LeaderBytes    int64  `json:"leader_bytes"`
-	GrowthPerHour  int64  `json:"growth_per_hour"`
-	PrevBytes      int64  `json:"prev_bytes"`
-	UnderRep       int    `json:"under_replicated_partitions"`
-	Offline        int    `json:"offline_partitions"`
-	Stale          bool   `json:"stale"`
-	ThresholdBytes *int64 `json:"threshold_bytes"`
-	WarnBytes      *int64 `json:"warn_bytes"`
-	OverStreak     int    `json:"over_streak"`
-	ConfirmedOver  bool   `json:"confirmed_over"`
-
-	GrowthThreshold  *int64  `json:"growth_threshold_bytes_per_hour"`
-	GrowthStreak     int     `json:"growth_over_streak"`
-	GrowthConfirmed  bool    `json:"growth_confirmed"`
-	HoursToLimit     *int64  `json:"hours_to_limit"`
-	PartitionSkew    float64 `json:"partition_skew_max_over_avg"`
-	RepStreak        int     `json:"replica_issue_streak"`
-	ReplicaConfirmed bool    `json:"replica_issue_confirmed"`
-}
-
-type apiPartition struct {
-	Partition int32   `json:"partition"`
-	Leader    int32   `json:"leader"`
-	Replicas  []int32 `json:"replicas"`
-	ISR       []int32 `json:"isr"`
-	SizeBytes int64   `json:"size_bytes"`
-	OffsetLag int64   `json:"offset_lag"`
-	UnderRep  bool    `json:"under_replicated"`
-	Offline   bool    `json:"offline"`
-}
-
-type apiResponse struct {
-	Cluster             string      `json:"cluster"`
-	ClusterID           string      `json:"cluster_id"`
-	ControllerID        int32       `json:"controller_id"`
-	PolledAt            time.Time   `json:"polled_at"`
-	PollOK              bool        `json:"poll_ok"`
-	LastError           string      `json:"last_error"`
-	StorageError        string      `json:"storage_error"`
-	SizeIncomplete      bool        `json:"size_incomplete"`
-	MetadataUnavailable bool        `json:"metadata_unavailable"`
-	TotalBytes          int64       `json:"total_bytes"`
-	StaleAfterSeconds   int64       `json:"stale_after_seconds"`
-	Brokers             []apiBroker `json:"brokers"`
-	BrokerErrors        []string    `json:"broker_errors"`
-	Topics              []apiTopic  `json:"topics"`
-}
-
-type apiBroker struct {
-	ID         int32  `json:"id"`
-	Host       string `json:"host"`
-	Bytes      int64  `json:"bytes"`
-	Partitions int    `json:"partitions"`
-}
-
-// apiBrokerShare extends apiBroker with its share of broker-reported bytes.
-type apiBrokerShare struct {
-	apiBroker
-	SharePct float64 `json:"share_pct"`
-}
-
-type apiBrokersResponse struct {
-	Cluster          string           `json:"cluster"`
-	ClusterID        string           `json:"cluster_id"`
-	PolledAt         time.Time        `json:"polled_at"`
-	PollOK           bool             `json:"poll_ok"`
-	LastError        string           `json:"last_error"`
-	TotalBrokerBytes int64            `json:"total_broker_bytes"`
-	Brokers          []apiBrokerShare `json:"brokers"`
-	SkewConfirmed    bool             `json:"skew_confirmed"`
-	SkewStreak       int              `json:"skew_streak"`
-	SkewBrokerID     int32            `json:"skew_broker_id"`
-	SkewSharePct     float64          `json:"skew_share_pct"`
-}
+// Legacy wire types alias the shared ops types so /api/*, /api/v1/* and the
+// MCP tools serve byte-identical JSON from one code path.
+type (
+	apiTopic           = ops.Topic
+	apiPartition       = ops.Partition
+	apiBroker          = ops.Broker
+	apiBrokerShare     = ops.BrokerShare
+	apiResponse        = ops.ClusterReport
+	apiBrokersResponse = ops.BrokersReport
+)
 
 func (s *Server) handleAPITopics(w http.ResponseWriter, r *http.Request, cluster string) {
-	snap, ok := s.deps.Clusters.Snapshot(cluster)
-	if !ok {
+	rep, err := s.ops.Cluster(cluster)
+	if err != nil {
 		writeJSONErr(w, http.StatusNotFound, "unknown cluster")
 		return
 	}
-	writeJSON(w, http.StatusOK, toAPIResponse(s, snap, nil))
+	writeJSON(w, http.StatusOK, rep)
 }
 
 func (s *Server) handleAPITopic(w http.ResponseWriter, r *http.Request, cluster string) {
-	name := r.PathValue("topic")
-	snap, ok := s.deps.Clusters.Snapshot(cluster)
-	if !ok {
+	detail, err := s.ops.Topic(cluster, r.PathValue("topic"))
+	switch {
+	case errors.Is(err, ops.ErrUnknownCluster):
 		writeJSONErr(w, http.StatusNotFound, "unknown cluster")
-		return
+	case errors.Is(err, ops.ErrUnknownTopic):
+		writeJSONErr(w, http.StatusNotFound, "unknown topic")
+	case err != nil:
+		writeJSONErr(w, http.StatusInternalServerError, "internal error")
+	default:
+		writeJSON(w, http.StatusOK, detail)
 	}
-	for _, t := range snap.Topics {
-		if t.Name != name {
-			continue
-		}
-		var parts []apiPartition
-		for _, p := range t.Parts {
-			parts = append(parts, apiPartition{
-				Partition: p.Partition,
-				Leader:    p.Leader,
-				Replicas:  p.Replicas,
-				ISR:       p.ISR,
-				SizeBytes: p.SizeBytes,
-				OffsetLag: p.OffsetLag,
-				UnderRep:  p.UnderRep,
-				Offline:   p.Offline,
-			})
-		}
-		body := toAPIResponse(s, snap, &t)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"cluster":    body.Cluster,
-			"topic":      body.Topics[0],
-			"partitions": parts,
-		})
-		return
-	}
-	writeJSONErr(w, http.StatusNotFound, "unknown topic")
-}
-
-func toAPIResponse(s *Server, snap poller.Snapshot, only *poller.TopicView) apiResponse {
-	resp := apiResponse{
-		Cluster:             snap.Cluster,
-		ClusterID:           snap.ClusterID,
-		ControllerID:        snap.ControllerID,
-		PolledAt:            snap.PolledAt.UTC(),
-		PollOK:              snap.PollOK,
-		LastError:           snap.LastError,
-		StorageError:        snap.StorageError,
-		SizeIncomplete:      snap.SizeIncomplete,
-		MetadataUnavailable: snap.MetadataUnavailable,
-		TotalBytes:          snap.TotalBytes,
-		StaleAfterSeconds:   int64(s.deps.Clusters.StaleThreshold().Seconds()),
-		Brokers:             make([]apiBroker, 0, len(snap.Brokers)),
-		BrokerErrors:        snap.BrokerErrors,
-		Topics:              make([]apiTopic, 0, len(snap.Topics)),
-	}
-	for _, b := range snap.Brokers {
-		resp.Brokers = append(resp.Brokers, apiBroker{
-			ID: b.ID, Host: b.Host, Bytes: b.Bytes, Partitions: b.Partitions,
-		})
-	}
-	for _, t := range snap.Topics {
-		if only != nil && t.Name != only.Name {
-			continue
-		}
-		resp.Topics = append(resp.Topics, apiTopic{
-			Name:           t.Name,
-			Partitions:     t.Partitions,
-			Replicas:       t.Replicas,
-			StorageBytes:   t.StorageBytes,
-			LeaderBytes:    t.LeaderBytes,
-			GrowthPerHour:  t.GrowthPerHour,
-			PrevBytes:      t.PrevBytes,
-			UnderRep:       t.UnderRep,
-			Offline:        t.Offline,
-			Stale:          t.Stale,
-			ThresholdBytes: t.ThresholdBytes,
-			WarnBytes:      t.WarnBytes,
-			OverStreak:     t.OverStreak,
-			ConfirmedOver:  t.ConfirmedOver,
-
-			GrowthThreshold:  t.GrowthThreshold,
-			GrowthStreak:     t.GrowthStreak,
-			GrowthConfirmed:  t.GrowthConfirmed,
-			HoursToLimit:     t.HoursToLimit,
-			PartitionSkew:    t.PartitionSkew,
-			RepStreak:        t.RepStreak,
-			ReplicaConfirmed: t.ReplicaConfirmed,
-		})
-	}
-	return resp
 }
 
 // handleAPIBrokers serves the per-broker storage view for automation (#12).
 func (s *Server) handleAPIBrokers(w http.ResponseWriter, r *http.Request, cluster string) {
-	snap, ok := s.deps.Clusters.Snapshot(cluster)
-	if !ok {
+	rep, err := s.ops.Brokers(cluster)
+	if err != nil {
 		writeJSONErr(w, http.StatusNotFound, "unknown cluster")
 		return
 	}
-	var total int64
-	for _, b := range snap.Brokers {
-		total += b.Bytes
-	}
-	resp := apiBrokersResponse{
-		Cluster:          snap.Cluster,
-		ClusterID:        snap.ClusterID,
-		PolledAt:         snap.PolledAt.UTC(),
-		PollOK:           snap.PollOK,
-		LastError:        snap.LastError,
-		TotalBrokerBytes: total,
-		Brokers:          make([]apiBrokerShare, 0, len(snap.Brokers)),
-		SkewConfirmed:    snap.SkewConfirmed,
-		SkewStreak:       snap.SkewStreak,
-		SkewBrokerID:     snap.SkewBrokerID,
-		SkewSharePct:     snap.SkewSharePct,
-	}
-	for _, b := range snap.Brokers {
-		share := 0.0
-		if total > 0 {
-			share = float64(b.Bytes) / float64(total) * 100
-		}
-		resp.Brokers = append(resp.Brokers, apiBrokerShare{
-			apiBroker: apiBroker{ID: b.ID, Host: b.Host, Bytes: b.Bytes, Partitions: b.Partitions},
-			SharePct:  math.Round(share*10) / 10,
-		})
-	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, rep)
 }
 
-type thresholdRequest struct {
-	Topic          string `json:"topic"`
-	ThresholdBytes int64  `json:"threshold_bytes"`
-	WarnBytes      *int64 `json:"warn_bytes"`
-	GrowthPerHour  *int64 `json:"growth_bytes_per_hour"`
-}
+type thresholdRequest = ops.ThresholdRequest
 
 func (s *Server) handleAPISetThreshold(w http.ResponseWriter, r *http.Request, cluster string) {
 	var body thresholdRequest
@@ -690,12 +556,17 @@ func (s *Server) handleAPISetThreshold(w http.ResponseWriter, r *http.Request, c
 		writeJSONErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if err := s.setThreshold(r, cluster, body); err != nil {
-		switch err {
-		case errUnknownTopic:
+	if err := s.ops.SetThreshold(r.Context(), cluster, body); err != nil {
+		switch {
+		case errors.Is(err, ops.ErrUnknownTopic):
 			writeJSONErr(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, ops.ErrStore):
+			// HEAD parity: the client gets the fixed string, the operator
+			// gets the driver detail in the log.
+			s.deps.Log.Error("set threshold failed", "cluster", cluster, "err", err)
+			writeJSONErr(w, http.StatusBadRequest, "store error")
 		default:
-			writeJSONErr(w, http.StatusBadRequest, err.Error())
+			writeJSONErr(w, http.StatusBadRequest, strings.TrimPrefix(err.Error(), ops.ErrValidation.Error()+": "))
 		}
 		return
 	}
@@ -710,55 +581,35 @@ func (s *Server) handleAPISetThreshold(w http.ResponseWriter, r *http.Request, c
 
 func (s *Server) handleAPIDeleteThreshold(w http.ResponseWriter, r *http.Request, cluster string) {
 	topic := r.PathValue("topic")
-	if err := s.deps.Store.Scoped(cluster).DeleteThreshold(r.Context(), topic); err != nil {
+	if err := s.ops.DeleteThreshold(r.Context(), cluster, topic); err != nil {
+		if errors.Is(err, ops.ErrUnknownCluster) {
+			writeJSONErr(w, http.StatusNotFound, "unknown cluster")
+			return
+		}
 		s.deps.Log.Error("delete threshold failed", "cluster", cluster, "err", err)
 		writeJSONErr(w, http.StatusInternalServerError, "store error")
 		return
 	}
-	s.refreshThresholds(r, cluster)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-var errUnknownTopic = fmt.Errorf("unknown topic")
-
+// setThreshold backs the dashboard form. It delegates to ops so the form,
+// the JSON APIs and MCP share one validation/write path, while keeping the
+// form's legacy error strings.
 func (s *Server) setThreshold(r *http.Request, cluster string, q thresholdRequest) error {
-	if err := validateTopic(q.Topic); err != nil {
+	err := s.ops.SetThreshold(r.Context(), cluster, q)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, ops.ErrStore):
+		s.deps.Log.Error("set threshold failed", "cluster", cluster, "err", err)
+		return errors.New("store error")
+	case errors.Is(err, ops.ErrValidation):
+		return errors.New(strings.TrimPrefix(err.Error(), ops.ErrValidation.Error()+": "))
+	default:
 		return err
 	}
-	if q.ThresholdBytes <= 0 || q.ThresholdBytes > 1<<62 {
-		return fmt.Errorf("threshold_bytes must be a positive integer")
-	}
-	if q.WarnBytes != nil && (*q.WarnBytes <= 0 || *q.WarnBytes >= q.ThresholdBytes) {
-		return fmt.Errorf("warn_bytes must be positive and below threshold_bytes")
-	}
-	if q.GrowthPerHour != nil && *q.GrowthPerHour <= 0 {
-		return fmt.Errorf("growth_bytes_per_hour must be a positive integer")
-	}
-	snap, ok := s.deps.Clusters.Snapshot(cluster)
-	if !ok {
-		return errUnknownCluster
-	}
-	known := false
-	for _, t := range snap.Topics {
-		if t.Name == q.Topic {
-			known = true
-			break
-		}
-	}
-	if !known {
-		// Guard against typo'd topics: only topics the poller has observed
-		// can carry a threshold.
-		return errUnknownTopic
-	}
-	if err := s.deps.Store.Scoped(cluster).SetThreshold(r.Context(), q.Topic, q.ThresholdBytes, q.WarnBytes, q.GrowthPerHour); err != nil {
-		s.deps.Log.Error("set threshold failed", "cluster", cluster, "err", err)
-		return fmt.Errorf("store error")
-	}
-	s.refreshThresholds(r, cluster)
-	return nil
 }
-
-var errUnknownCluster = fmt.Errorf("unknown cluster")
 
 func validateTopic(name string) error {
 	if len(name) < 1 || len(name) > 249 {

@@ -1,7 +1,7 @@
 # kafka-phoenix-ext Deployment — separate pod, never a Phoenix sidecar.
 # Adjust namespace, image tag, Kafka cluster env and resource values before
 # applying. Expected secrets:
-#   kafka-phoenix-ext    (key sasl-password)
+#   kafka-phoenix-ext    (keys sasl-password; phoenix-identity-secret optional)
 #   kafka-phoenix-ext-db (key dsn)
 apiVersion: apps/v1
 kind: Deployment
@@ -65,6 +65,19 @@ spec:
               value: /kafka
             - name: LISTEN_ADDR
               value: ":8080"
+            # Optional: verifies X-Phoenix-Identity from the Phoenix extension
+            # gateway on /api/v1 and /mcp. Same value as the gateway's signing
+            # secret for this extension. Leave the key absent (it is optional)
+            # or the variable out to keep the UI_TOKEN / open behaviour.
+            - name: PHOENIX_IDENTITY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: kafka-phoenix-ext
+                  key: phoenix-identity-secret
+                  optional: true
+            # The `aud` the gateway signs for: this extension's id in Phoenix.
+            - name: PHOENIX_EXTENSION_ID
+              value: "kafka-phoenix-ext"
           volumeMounts:
             - name: kafka-ca
               mountPath: /etc/kafka-ca

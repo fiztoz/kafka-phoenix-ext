@@ -243,3 +243,74 @@ func TestEnvKey(t *testing.T) {
 		t.Fatalf("envKey(prod-eu) = %q", got)
 	}
 }
+
+// phoenixEnv is baseEnv plus a minimal single-cluster layout, so Phoenix
+// identity validation is the only thing under test.
+func phoenixEnv(t *testing.T) {
+	t.Helper()
+	baseEnv(t)
+	t.Setenv("KAFKA_BROKERS", "kafka-0.kafka.svc:9092")
+}
+
+func TestLoadPhoenixIdentitySecretLength(t *testing.T) {
+	phoenixEnv(t)
+	t.Setenv("PHOENIX_IDENTITY_SECRET", strings.Repeat("s", 31))
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "PHOENIX_IDENTITY_SECRET must be at least 32 bytes") {
+		t.Fatalf("31-byte secret must be rejected with the length error, got: %v", err)
+	}
+
+	t.Setenv("PHOENIX_IDENTITY_SECRET", strings.Repeat("s", 32))
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("32-byte secret rejected: %v", err)
+	}
+	if len(cfg.PhoenixIdentitySecret) != 32 {
+		t.Fatalf("secret not carried into Config (len %d)", len(cfg.PhoenixIdentitySecret))
+	}
+}
+
+func TestLoadPhoenixIdentitySecretEmptyOK(t *testing.T) {
+	phoenixEnv(t)
+	t.Setenv("PHOENIX_IDENTITY_SECRET", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("unset identity secret must stay optional: %v", err)
+	}
+	if cfg.PhoenixIdentitySecret != "" {
+		t.Fatal("empty identity secret should stay empty")
+	}
+}
+
+func TestLoadPhoenixExtensionIDDefault(t *testing.T) {
+	phoenixEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PhoenixExtensionID != "kafka-phoenix-ext" {
+		t.Fatalf("extension id default = %q, want kafka-phoenix-ext", cfg.PhoenixExtensionID)
+	}
+}
+
+func TestLoadPhoenixExtensionIDTrimmed(t *testing.T) {
+	phoenixEnv(t)
+	t.Setenv("PHOENIX_EXTENSION_ID", "  kafka-phoenix-ext  ")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PhoenixExtensionID != "kafka-phoenix-ext" {
+		t.Fatalf("extension id not trimmed: %q", cfg.PhoenixExtensionID)
+	}
+}
+
+// env/v11 maps an explicitly empty PHOENIX_EXTENSION_ID back to envDefault,
+// so the reachable "explicitly blank" case is whitespace: it must be trimmed
+// to empty and rejected, never silently defaulted.
+func TestLoadPhoenixExtensionIDBlankRejected(t *testing.T) {
+	phoenixEnv(t)
+	t.Setenv("PHOENIX_EXTENSION_ID", "   ")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "PHOENIX_EXTENSION_ID must not be empty") {
+		t.Fatalf("blank extension id must be rejected, got: %v", err)
+	}
+}

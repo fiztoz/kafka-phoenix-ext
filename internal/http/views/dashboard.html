@@ -24,6 +24,7 @@
       <label class="sr-only" for="filter">Filter topics</label>
       <input type="search" id="filter" placeholder="Filter topics (press /)" autocomplete="off" spellcheck="false">
     </div>
+    <a class="btn" id="api-guide-open" href="#api-guide">API &amp; MCP</a>
     <a class="btn btn-solid" href="{{path .BasePath "/wallboard"}}">Wallboard</a>
   </div>
 </header>
@@ -126,6 +127,88 @@
 <div class="banner warn">Partial data: {{.}}</div>
 {{end}}
 
+<details class="guide" id="api-guide">
+<summary>API &amp; MCP guide</summary>
+<div class="guide-body">
+  <p>This dashboard reads the same data the JSON API and the MCP tools read, from the last poll.
+    Replace <code>{cluster}</code> with a cluster id; list them with
+    <code>GET {{path .API.BasePath "/api/v1/clusters"}}</code>.</p>
+
+  <h3>Access</h3>
+  {{if .API.HasIdentity}}
+  <div class="access">
+    <strong>Through Phoenix</strong> <span class="badge ok">per-user</span>
+    <p>Phoenix checks the caller's API key and grant for this extension, then forwards a signed identity.
+      Each person keeps their own scopes, an admin can revoke access, and calls are logged under their name.
+      A present-but-unverifiable identity header is refused, never downgraded to another mode.</p>
+    <div class="snippet"><pre>MCP   https://&lt;phoenix-host&gt;/api/extensions/{{or .API.ExtensionID "&lt;extension-id&gt;"}}/call/mcp
+REST  https://&lt;phoenix-host&gt;/api/extensions/{{or .API.ExtensionID "&lt;extension-id&gt;"}}/call/api/v1/c/{cluster}/topics</pre></div>
+    <p>The gateway forwards what follows <code>/call</code> to this extension at its root, so the
+      <code>{{.API.BasePath}}</code> prefix is not part of a gateway URL.</p>
+    <p>The gateway path arrives with <strong>uptime-phoenix#188</strong>, which is still pending: until it ships,
+      those URLs return 404.{{if .API.HasUIToken}} The direct URLs below are the live ones today.{{end}}</p>
+    <div class="snippet"><pre>claude mcp add --transport http kafka \
+  <span class="origin">https://&lt;phoenix-host&gt;</span>/api/extensions/{{or .API.ExtensionID "&lt;extension-id&gt;"}}/call/mcp \
+  --header "Authorization: ApiKey $PHOENIX_API_KEY"</pre></div>
+    {{if not .API.HasUIToken}}
+    <p>Direct calls are refused on this instance: with an identity secret configured and no UI token,
+      the only accepted path is through Phoenix.</p>
+    {{end}}
+  </div>
+  {{end}}
+  {{if .API.HasUIToken}}
+  <div class="access">
+    <strong>Direct</strong> <span class="badge warn">shared token</span>
+    <p>Send this instance's UI token as a bearer header. Header only — a query parameter is rejected.
+      It grants read and write, and everyone holding the same token looks the same in the logs.</p>
+    <div class="snippet"><pre>MCP   https://&lt;phoenix-host&gt;{{path .API.BasePath "/mcp"}}</pre></div>
+    <div class="snippet"><pre>curl -H "Authorization: Bearer &lt;your UI_TOKEN&gt;" \
+  "https://&lt;phoenix-host&gt;{{path .API.BasePath "/api/v1/c/{cluster}/topics?sort=size&limit=10"}}"</pre></div>
+    <div class="snippet"><pre>claude mcp add --transport http kafka \
+  <span class="origin">https://&lt;phoenix-host&gt;</span>{{path .API.BasePath "/mcp"}} \
+  --header "Authorization: Bearer &lt;your UI_TOKEN&gt;"</pre></div>
+  </div>
+  {{end}}
+  {{if and (not .API.HasIdentity) (not .API.HasUIToken)}}
+  <div class="access">
+    <strong>Open</strong> <span class="badge warn">no credentials</span>
+    <p>No identity secret and no UI token are configured, so anyone who can reach this page can read and
+      change thresholds. Set one of them to close it. Health endpoints stay open either way.</p>
+    <div class="snippet"><pre>MCP   https://&lt;phoenix-host&gt;{{path .API.BasePath "/mcp"}}</pre></div>
+    <div class="snippet"><pre>claude mcp add --transport http kafka <span class="origin">https://&lt;phoenix-host&gt;</span>{{path .API.BasePath "/mcp"}}</pre></div>
+  </div>
+  {{end}}
+
+  <h3>Versioned JSON API</h3>
+  <table class="guide-table">
+    <tr><td><code>GET {{path .API.BasePath "/api/v1/whoami"}}</code></td><td>Who you are and your scopes. Check access here first.</td></tr>
+    <tr><td><code>GET {{path .API.BasePath "/api/v1/clusters"}}</code></td><td>Every polled cluster: poll health, totals, topic count, confirmed alerts.</td></tr>
+    <tr><td><code>GET {{path .API.BasePath "/api/v1/c/{cluster}"}}</code></td><td>One cluster's report: topics, brokers and the alarm roll-ups.</td></tr>
+    <tr><td><code>GET {{path .API.BasePath "/api/v1/c/{cluster}/topics"}}</code></td><td>Topics. Query: <code>sort</code>, <code>prefix</code>, <code>confirmed_over</code>, <code>growth_confirmed</code>, <code>replica_issue</code>, <code>stale</code>, <code>limit</code> (1–1000).</td></tr>
+    <tr><td><code>GET {{path .API.BasePath "/api/v1/c/{cluster}/topics/{topic}"}}</code></td><td>One topic in full: usage, thresholds, alarm state, per-partition sizes, leaders and ISR.</td></tr>
+    <tr><td><code>GET {{path .API.BasePath "/api/v1/c/{cluster}/brokers"}}</code></td><td>Per-broker bytes, hosted partitions, share of cluster bytes, disk skew.</td></tr>
+    <tr><td><code>POST {{path .API.BasePath "/api/v1/c/{cluster}/thresholds"}}</code></td><td>Set a capacity/growth alarm. Body: <code>{ "topic", "threshold_bytes", "warn_bytes", "growth_bytes_per_hour" }</code>. Needs write scope.</td></tr>
+    <tr><td><code>DELETE {{path .API.BasePath "/api/v1/c/{cluster}/thresholds/{topic}"}}</code></td><td>Disarm a topic's alarms (204). Deleting a missing row is not an error. Needs write scope.</td></tr>
+  </table>
+  <p>Errors are JSON: <code>{"error": "…"}</code> with 400 (bad query or body), 401 (missing or bad credentials),
+    403 (missing scope) or 404 (unknown cluster or topic).</p>
+
+  <h3>MCP</h3>
+  <p>Streamable HTTP transport at <code>{{path .API.BasePath "/mcp"}}</code>, answering the same data as the
+    endpoints above. Point an AI client at it with the header for your access mode.</p>
+  <table class="guide-table">
+    <tr><td><code>kafka_clusters_summary</code></td><td>All clusters with poll health, totals and confirmed alarms. Start here.</td></tr>
+    <tr><td><code>kafka_list_topics</code></td><td>One cluster's topics, filterable and sortable.</td></tr>
+    <tr><td><code>kafka_get_topic</code></td><td>One topic with per-partition detail.</td></tr>
+    <tr><td><code>kafka_broker_health</code></td><td>Per-broker bytes, partition counts, share and confirmed skew.</td></tr>
+    <tr><td><code>kafka_set_threshold</code></td><td>Set or replace a topic's capacity and growth alarm. <span class="badge neutral">write scope</span></td></tr>
+    <tr><td><code>kafka_delete_threshold</code></td><td>Remove a topic's threshold bundle. <span class="badge neutral">write scope</span></td></tr>
+  </table>
+  <p>Write tools are listed only for callers holding a write grant; a read-only caller still gets the four
+    read tools, and a write call from it is refused.</p>
+</div>
+</details>
+
 <footer class="foot">
   Storage counts every replica copy reported by DescribeLogDirs (cluster-wide disk footprint).
   Data counts leader copies only (logical size). Growth and time-to-limit use a rolling window
@@ -163,6 +246,18 @@
     }
   });
   apply();
+})();
+</script>
+<script>
+(function () {
+  // #api-guide is a deep link: open the guide when the page loads with it.
+  var guide = document.getElementById("api-guide");
+  if (!guide) return;
+  var openBtn = document.getElementById("api-guide-open");
+  function sync() { if (window.location.hash === "#api-guide") guide.open = true; }
+  sync();
+  window.addEventListener("hashchange", sync);
+  if (openBtn) openBtn.addEventListener("click", function () { guide.open = true; });
 })();
 </script>
 </body>

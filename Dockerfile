@@ -6,7 +6,8 @@ ENV CGO_ENABLED=0
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN go build -trimpath -ldflags="-s -w" -o /out/kafka-phoenix-ext ./cmd/kafka-phoenix-ext
+ARG VERSION=dev
+RUN go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/kafka-phoenix-ext ./cmd/kafka-phoenix-ext
 
 FROM gcr.io/distroless/static:nonroot
 COPY --from=build /out/kafka-phoenix-ext /kafka-phoenix-ext
