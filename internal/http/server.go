@@ -31,6 +31,10 @@ var assets embed.FS
 type ClusterSource interface {
 	// Clusters returns the configured cluster ids in declaration order.
 	Clusters() []string
+	// Health returns fixed-size health state; false when the cluster is unknown.
+	Health(cluster string) (poller.HealthSnapshot, bool)
+	// TopicHealth returns one topic's compact threshold state.
+	TopicHealth(cluster, topic string) (poller.TopicHealth, bool)
 	// Snapshot returns one cluster's last observation; false when unknown.
 	Snapshot(cluster string) (poller.Snapshot, bool)
 	// StaleThreshold is how old a sample must be before the UI flags it stale.
@@ -291,13 +295,13 @@ func (s *Server) handleHealthClusters(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	var failed []string
 	for _, id := range s.deps.Clusters.Clusters() {
-		snap, ok := s.deps.Clusters.Snapshot(id)
+		health, ok := s.deps.Clusters.Health(id)
 		if !ok {
 			failed = append(failed, id+" (unknown)")
 			continue
 		}
-		if !snap.PollOK {
-			failed = append(failed, id+" ("+readyMessage(snap)+")")
+		if !health.PollOK {
+			failed = append(failed, id+" ("+readyMessage(health)+")")
 		}
 	}
 	if len(failed) == 0 {
@@ -310,50 +314,48 @@ func (s *Server) handleHealthClusters(w http.ResponseWriter, _ *http.Request) {
 
 // readyMessage explains why one cluster is not ready. An ACL problem must
 // never be reported as "unreachable": the on-call response differs.
-func readyMessage(snap poller.Snapshot) string {
-	if snap.LastError == "" {
+func readyMessage(health poller.HealthSnapshot) string {
+	if health.LastError == "" {
 		return "no successful poll yet"
 	}
-	if classifyErr(snap.LastError) == errAuth {
-		return "authenticated but missing ACLs: " + snap.LastError
+	if classifyErr(health.LastError) == errAuth {
+		return "authenticated but missing ACLs: " + health.LastError
 	}
-	return snap.LastError
+	return health.LastError
 }
 
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request, cluster string) {
-	snap, ok := s.deps.Clusters.Snapshot(cluster)
+	health, ok := s.deps.Clusters.Health(cluster)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if !ok {
 		http.Error(w, "unknown cluster", http.StatusNotFound)
 		return
 	}
-	if snap.PollOK {
+	if health.PollOK {
 		_, _ = w.Write([]byte("ok"))
 		return
 	}
 	w.WriteHeader(http.StatusServiceUnavailable)
-	_, _ = w.Write([]byte(readyMessage(snap)))
+	_, _ = w.Write([]byte(readyMessage(health)))
 }
 
 // handleHealthReplicas is 503 while any topic stays under-replicated or
 // offline across confirmSamples polls. Metadata alone feeds this, so it
 // needs no extra ACLs beyond what the poller already uses.
 func (s *Server) handleHealthReplicas(w http.ResponseWriter, r *http.Request, cluster string) {
-	snap, ok := s.deps.Clusters.Snapshot(cluster)
+	health, ok := s.deps.Clusters.Health(cluster)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if !ok {
 		http.Error(w, "unknown cluster", http.StatusNotFound)
 		return
 	}
-	for _, t := range snap.Topics {
-		if t.ReplicaConfirmed {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = fmt.Fprintf(w, "topic %s has under-replicated or offline partitions for %d consecutive polls",
-				t.Name, t.RepStreak)
-			return
-		}
+	if health.ReplicaConfirmed {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = fmt.Fprintf(w, "topic %s has under-replicated or offline partitions for %d consecutive polls",
+			health.ReplicaTopic, health.ReplicaStreak)
+		return
 	}
-	if snap.MetadataUnavailable || replicaObservationUnavailable(snap) {
+	if health.ReplicaUnavailable {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte("replica metadata unavailable"))
 		return
@@ -361,31 +363,20 @@ func (s *Server) handleHealthReplicas(w http.ResponseWriter, r *http.Request, cl
 	_, _ = w.Write([]byte("ok"))
 }
 
-func replicaObservationUnavailable(snap poller.Snapshot) bool {
-	for _, t := range snap.Topics {
-		if t.ReplicaUnavailable {
-			return true
-		}
-	}
-	return false
-}
-
 // handleHealthGrowth is 503 while any topic's rolling growth rate stays at
 // or above its operator-set growth limit across confirmSamples polls.
 func (s *Server) handleHealthGrowth(w http.ResponseWriter, r *http.Request, cluster string) {
-	snap, ok := s.deps.Clusters.Snapshot(cluster)
+	health, ok := s.deps.Clusters.Health(cluster)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if !ok {
 		http.Error(w, "unknown cluster", http.StatusNotFound)
 		return
 	}
-	for _, t := range snap.Topics {
-		if t.GrowthConfirmed {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = fmt.Fprintf(w, "topic %s growing %s/hr over growth limit %s/hr for %d consecutive polls",
-				t.Name, Growth(t.GrowthPerHour), HumanBytes(numValue(t.GrowthThreshold)), t.GrowthStreak)
-			return
-		}
+	if health.GrowthConfirmed {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = fmt.Fprintf(w, "topic %s growing %s/hr over growth limit %s/hr for %d consecutive polls",
+			health.GrowthTopic, Growth(health.GrowthPerHour), HumanBytes(health.GrowthThreshold), health.GrowthStreak)
+		return
 	}
 	_, _ = w.Write([]byte("ok"))
 }
@@ -394,63 +385,58 @@ func (s *Server) handleHealthGrowth(w http.ResponseWriter, r *http.Request, clus
 // policy (share of cluster bytes or absolute cap) across confirmSamples
 // polls.
 func (s *Server) handleHealthBrokers(w http.ResponseWriter, r *http.Request, cluster string) {
-	snap, ok := s.deps.Clusters.Snapshot(cluster)
+	health, ok := s.deps.Clusters.Health(cluster)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if !ok {
 		http.Error(w, "unknown cluster", http.StatusNotFound)
 		return
 	}
-	if snap.SkewConfirmed {
+	if health.SkewConfirmed {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = fmt.Fprintf(w, "broker %d holds %.1f%% of cluster storage for %d consecutive polls",
-			snap.SkewBrokerID, snap.SkewSharePct, snap.SkewStreak)
+			health.SkewBrokerID, health.SkewSharePct, health.SkewStreak)
 		return
 	}
 	_, _ = w.Write([]byte("ok"))
 }
 
 func (s *Server) handleThresholdsAll(w http.ResponseWriter, r *http.Request, cluster string) {
-	snap, ok := s.deps.Clusters.Snapshot(cluster)
+	health, ok := s.deps.Clusters.Health(cluster)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if !ok {
 		http.Error(w, "unknown cluster", http.StatusNotFound)
 		return
 	}
-	for _, t := range snap.Topics {
-		if t.ConfirmedOver {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = fmt.Fprintf(w, "topic %s over threshold (%d consecutive samples)", t.Name, t.OverStreak)
-			return
-		}
+	if health.ThresholdConfirmed {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = fmt.Fprintf(w, "topic %s over threshold (%d consecutive samples)", health.ThresholdTopic, health.ThresholdStreak)
+		return
 	}
 	_, _ = w.Write([]byte("ok"))
 }
 
 func (s *Server) handleThresholdsTopic(w http.ResponseWriter, r *http.Request, cluster string) {
 	name := r.PathValue("topic")
-	snap, ok := s.deps.Clusters.Snapshot(cluster)
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	if !ok {
+	if _, ok := s.deps.Clusters.Health(cluster); !ok {
 		http.Error(w, "unknown cluster", http.StatusNotFound)
 		return
 	}
-	for _, t := range snap.Topics {
-		if t.Name == name {
-			if t.ThresholdBytes == nil {
-				_, _ = w.Write([]byte("ok")) // no threshold set for this topic
-				return
-			}
-			if t.ConfirmedOver {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = fmt.Fprintf(w, "topic %s over threshold", name)
-				return
-			}
-			_, _ = w.Write([]byte("ok"))
-			return
-		}
+	health, ok := s.deps.Clusters.TopicHealth(cluster, name)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if !ok {
+		http.Error(w, "unknown topic", http.StatusNotFound)
+		return
 	}
-	// Unknown topic: 404 without leaking cluster topology.
-	http.Error(w, "unknown topic", http.StatusNotFound)
+	if !health.ThresholdSet {
+		_, _ = w.Write([]byte("ok")) // no threshold set for this topic
+		return
+	}
+	if health.ConfirmedOver {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = fmt.Fprintf(w, "topic %s over threshold", name)
+		return
+	}
+	_, _ = w.Write([]byte("ok"))
 }
 
 // --- icon ---

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -186,12 +187,22 @@ func TestTwoSampleHysteresis(t *testing.T) {
 	if tv.OverStreak != 2 || !tv.ConfirmedOver {
 		t.Fatalf("tick2: streak=%d confirmed=%v", tv.OverStreak, tv.ConfirmedOver)
 	}
+	health := p.Health()
+	if !health.ThresholdConfirmed || health.ThresholdTopic != "orders" || health.ThresholdStreak != 2 {
+		t.Fatalf("compact health did not publish threshold alarm: %+v", health)
+	}
+	if topicHealth, ok := p.TopicHealth("orders"); !ok || !topicHealth.ThresholdSet || !topicHealth.ConfirmedOver {
+		t.Fatalf("compact topic health did not publish threshold alarm: %+v, found=%v", topicHealth, ok)
+	}
 
 	src.set(cluster("orders", 1000))
 	p.tick(ctx) // recovered: reset
 	tv = p.Snapshot().Topics[0]
 	if tv.OverStreak != 0 || tv.ConfirmedOver {
 		t.Fatalf("tick3: streak=%d confirmed=%v", tv.OverStreak, tv.ConfirmedOver)
+	}
+	if health = p.Health(); health.ThresholdConfirmed {
+		t.Fatalf("compact health retained cleared threshold alarm: %+v", health)
 	}
 }
 
@@ -215,6 +226,9 @@ func TestDescribeFailureKeepsLastGood(t *testing.T) {
 	}
 	if len(snap.Topics) != 1 || snap.Topics[0].StorageBytes != 1000 {
 		t.Fatalf("last good topics lost: %+v", snap.Topics)
+	}
+	if health := p.Health(); health.PollOK || !strings.Contains(health.LastError, "cluster unreachable") {
+		t.Fatalf("compact health did not publish describe failure: %+v", health)
 	}
 }
 
@@ -246,6 +260,12 @@ func TestRefreshThresholdsRecomputesWithoutTick(t *testing.T) {
 	}
 	if tv.ThresholdBytes == nil || *tv.ThresholdBytes != 3000 {
 		t.Fatalf("threshold not updated: %+v", tv)
+	}
+	if health := p.Health(); health.ThresholdConfirmed {
+		t.Fatalf("compact health not refreshed after threshold change: %+v", health)
+	}
+	if topicHealth, ok := p.TopicHealth("orders"); !ok || !topicHealth.ThresholdSet || topicHealth.ConfirmedOver {
+		t.Fatalf("compact topic health not refreshed: %+v, found=%v", topicHealth, ok)
 	}
 }
 
