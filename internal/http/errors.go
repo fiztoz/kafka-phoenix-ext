@@ -2,9 +2,9 @@ package http
 
 import "strings"
 
-// errKind buckets a failed poll so the UI and /health/ready can say what
-// actually went wrong. "Kafka is down" and "this principal lacks ACLs" need
-// different on-call responses; the raw error string alone buries that.
+// errKind buckets a failed poll so the authenticated UI can say what actually
+// went wrong. "Kafka is down" and "this principal lacks ACLs" need different
+// on-call responses; the raw error string alone buries that.
 type errKind string
 
 const (
