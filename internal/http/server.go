@@ -69,6 +69,10 @@ type Server struct {
 	icon []byte
 }
 
+// Requests only carry a UI token or a small threshold form/JSON object. Keep
+// the cap generous for those inputs while bounding work before authentication.
+const maxRequestBodyBytes int64 = 1 << 20
+
 // New parses templates and builds the server.
 func New(deps Deps) (*Server, error) {
 	funcs := template.FuncMap{
@@ -122,7 +126,12 @@ func (s *Server) Handler() http.Handler {
 	if s.deps.BasePath != "/" {
 		s.register(mux, "/")
 	}
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) register(mux *http.ServeMux, prefix string) {
