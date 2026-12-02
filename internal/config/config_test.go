@@ -13,6 +13,8 @@ func baseEnv(t *testing.T) {
 	t.Setenv("KAFKA_TIMEOUT", "45s")
 	t.Setenv("KAFKA_BROKER_SKEW_PCT", "60")
 	t.Setenv("BASE_PATH", "/kafka")
+	t.Setenv("UI_TOKEN", "")
+	t.Setenv("UI_UNSAFE_ALLOW_NO_AUTH", "false")
 }
 
 func TestLoadAcceptsDisposableChartSecrets(t *testing.T) {
@@ -62,6 +64,38 @@ func TestLoadRejectsMissingBrokers(t *testing.T) {
 
 	if _, err := Load(); err == nil {
 		t.Fatal("a single-cluster layout without KAFKA_BROKERS must fail")
+	}
+}
+
+func TestLoadUIAuthDefaultsClosedAndRestrictsUnsafeOptIn(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("KAFKA_BROKERS", "kafka-0.kafka.svc:9092")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.UIUnsafeAllowNoAuth {
+		t.Fatal("unauthenticated UI must not be enabled by default")
+	}
+
+	t.Setenv("UI_UNSAFE_ALLOW_NO_AUTH", "true")
+	for _, addr := range []string{":8080", "0.0.0.0:8080", "[::]:8080", "localhost:8080"} {
+		t.Setenv("LISTEN_ADDR", addr)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "loopback LISTEN_ADDR") {
+			t.Fatalf("unsafe UI on %s must fail, got %v", addr, err)
+		}
+	}
+
+	for _, addr := range []string{"127.0.0.1:8080", "[::1]:8080"} {
+		t.Setenv("LISTEN_ADDR", addr)
+		cfg, err = Load()
+		if err != nil {
+			t.Fatalf("loopback development opt-in on %s: %v", addr, err)
+		}
+		if !cfg.UIUnsafeAllowNoAuth {
+			t.Fatal("loopback development opt-in was not preserved")
+		}
 	}
 }
 
