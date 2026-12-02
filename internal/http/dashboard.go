@@ -518,6 +518,10 @@ func (s *Server) handleThresholdForm(w http.ResponseWriter, r *http.Request, clu
 		http.Redirect(w, r, JoinPath(s.clusterBase(cluster), "/"), http.StatusSeeOther)
 	}
 	if err := r.ParseForm(); err != nil {
+		if requestBodyTooLarge(err) {
+			writeRequestTooLarge(w, r)
+			return
+		}
 		http.Error(w, "invalid form", http.StatusBadRequest)
 		return
 	}
@@ -558,6 +562,10 @@ func (s *Server) handleThresholdDeleteForm(w http.ResponseWriter, r *http.Reques
 		http.Redirect(w, r, JoinPath(s.clusterBase(cluster), "/"), http.StatusSeeOther)
 	}
 	if err := r.ParseForm(); err != nil {
+		if requestBodyTooLarge(err) {
+			writeRequestTooLarge(w, r)
+			return
+		}
 		http.Error(w, "invalid form", http.StatusBadRequest)
 		return
 	}
