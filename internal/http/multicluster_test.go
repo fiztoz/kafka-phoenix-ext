@@ -39,6 +39,26 @@ func (m *multiSource) Snapshot(cluster string) (poller.Snapshot, bool) {
 	return s, ok
 }
 
+func (m *multiSource) Health(cluster string) (poller.HealthSnapshot, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s, ok := m.snaps[cluster]
+	if !ok {
+		return poller.HealthSnapshot{}, false
+	}
+	return poller.SummarizeHealth(s), true
+}
+
+func (m *multiSource) TopicHealth(cluster, topic string) (poller.TopicHealth, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s, ok := m.snaps[cluster]
+	if !ok {
+		return poller.TopicHealth{}, false
+	}
+	return compactTopicHealth(s, topic)
+}
+
 func (m *multiSource) StaleThreshold() time.Duration { return m.stale }
 
 func (m *multiSource) set(cluster string, s poller.Snapshot) {

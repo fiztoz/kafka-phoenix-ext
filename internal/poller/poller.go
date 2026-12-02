@@ -88,6 +88,80 @@ type Snapshot struct {
 	StorageError string
 }
 
+// HealthSnapshot is the compact state consumed by unauthenticated health
+// handlers. It contains no topic, partition, replica, ISR, or broker slices,
+// so reading it does not copy topology-sized data.
+type HealthSnapshot struct {
+	PollOK    bool
+	LastError string
+
+	ThresholdConfirmed bool
+	ThresholdTopic     string
+	ThresholdStreak    int
+
+	ReplicaConfirmed   bool
+	ReplicaTopic       string
+	ReplicaStreak      int
+	ReplicaUnavailable bool
+
+	GrowthConfirmed bool
+	GrowthTopic     string
+	GrowthPerHour   int64
+	GrowthThreshold int64
+	GrowthStreak    int
+
+	SkewConfirmed bool
+	SkewStreak    int
+	SkewBrokerID  int32
+	SkewSharePct  float64
+}
+
+// TopicHealth is the compact state needed by one topic's threshold monitor.
+type TopicHealth struct {
+	ThresholdSet  bool
+	ConfirmedOver bool
+}
+
+// SummarizeHealth derives the fixed-size health state from an observation.
+// Pollers cache the result when observations change; it is exported so other
+// in-memory ClusterSource implementations can preserve the same semantics.
+func SummarizeHealth(s Snapshot) HealthSnapshot {
+	h := HealthSnapshot{
+		PollOK:             s.PollOK,
+		LastError:          s.LastError,
+		ReplicaUnavailable: s.MetadataUnavailable,
+		SkewConfirmed:      s.SkewConfirmed,
+		SkewStreak:         s.SkewStreak,
+		SkewBrokerID:       s.SkewBrokerID,
+		SkewSharePct:       s.SkewSharePct,
+	}
+	for _, topic := range s.Topics {
+		if !h.ThresholdConfirmed && topic.ConfirmedOver {
+			h.ThresholdConfirmed = true
+			h.ThresholdTopic = topic.Name
+			h.ThresholdStreak = topic.OverStreak
+		}
+		if !h.ReplicaConfirmed && topic.ReplicaConfirmed {
+			h.ReplicaConfirmed = true
+			h.ReplicaTopic = topic.Name
+			h.ReplicaStreak = topic.RepStreak
+		}
+		if topic.ReplicaUnavailable {
+			h.ReplicaUnavailable = true
+		}
+		if !h.GrowthConfirmed && topic.GrowthConfirmed {
+			h.GrowthConfirmed = true
+			h.GrowthTopic = topic.Name
+			h.GrowthPerHour = topic.GrowthPerHour
+			if topic.GrowthThreshold != nil {
+				h.GrowthThreshold = *topic.GrowthThreshold
+			}
+			h.GrowthStreak = topic.GrowthStreak
+		}
+	}
+	return h
+}
+
 // SkewPolicy is the broker disk-skew alert policy. SharePct is the share of
 // cluster bytes one broker may hold before it counts as skew (needs >= 2
 // brokers); MaxBytes is an absolute per-broker cap. Zero disables each arm.
@@ -124,15 +198,17 @@ type Poller struct {
 	// now is injectable for tests.
 	now func() time.Time
 
-	mu          sync.RWMutex
-	snap        Snapshot
-	prev        map[string]prevSample
-	windows     map[string][]prevSample
-	streaks     map[string]int
-	repStreaks  map[string]int
-	growStreaks map[string]int
-	skewStreak  int
-	thresholds  map[string]store.ThresholdRow
+	mu           sync.RWMutex
+	snap         Snapshot
+	health       HealthSnapshot
+	healthTopics map[string]TopicHealth
+	prev         map[string]prevSample
+	windows      map[string][]prevSample
+	streaks      map[string]int
+	repStreaks   map[string]int
+	growStreaks  map[string]int
+	skewStreak   int
+	thresholds   map[string]store.ThresholdRow
 }
 
 // New builds a Poller for one cluster. The snapshot is seeded from durable
@@ -232,6 +308,37 @@ func (p *Poller) Snapshot() Snapshot {
 	return cloneSnapshot(p.snap)
 }
 
+// Health returns a fixed-size copy of the last observation's health state.
+// Unlike Snapshot, its cost is independent of Kafka topology cardinality.
+func (p *Poller) Health() HealthSnapshot {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.health
+}
+
+// TopicHealth returns one topic's threshold state without exposing or
+// copying the full topic and partition observation.
+func (p *Poller) TopicHealth(topic string) (TopicHealth, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	h, ok := p.healthTopics[topic]
+	return h, ok
+}
+
+// rebuildHealthLocked publishes compact health state alongside p.snap. The
+// caller holds p.mu; all topology-sized work therefore happens on poll or
+// threshold refresh, never in response to an unauthenticated health request.
+func (p *Poller) rebuildHealthLocked() {
+	p.health = SummarizeHealth(p.snap)
+	p.healthTopics = make(map[string]TopicHealth, len(p.snap.Topics))
+	for _, topic := range p.snap.Topics {
+		p.healthTopics[topic.Name] = TopicHealth{
+			ThresholdSet:  topic.ThresholdBytes != nil,
+			ConfirmedOver: topic.ConfirmedOver,
+		}
+	}
+}
+
 // PollOnce runs one observation. Run calls it on each interval.
 func (p *Poller) PollOnce(ctx context.Context) { p.tick(ctx) }
 
@@ -245,6 +352,7 @@ func (p *Poller) tick(ctx context.Context) {
 		p.mu.Lock()
 		p.snap.PollOK = false
 		p.snap.LastError = fmt.Sprintf("describe: %v", err)
+		p.rebuildHealthLocked()
 		p.mu.Unlock()
 		p.log.Warn("poller: describe failed; keeping last good sample", "cluster", p.cluster, "err", err)
 		return
@@ -262,6 +370,7 @@ func (p *Poller) tick(ctx context.Context) {
 
 	p.mu.Lock()
 	rows := p.observeLocked(described, now)
+	p.rebuildHealthLocked()
 	p.mu.Unlock()
 
 	if described.SizeIncomplete {
@@ -332,6 +441,7 @@ func (p *Poller) applyThresholdsLocked() {
 			tv.GrowthConfirmed = false
 		}
 	}
+	p.rebuildHealthLocked()
 }
 
 // growthFromWindow derives the previous sample and the growth rate over the
