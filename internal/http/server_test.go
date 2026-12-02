@@ -241,6 +241,31 @@ func TestUIAuthTokenHandOff(t *testing.T) {
 	}
 }
 
+func TestRequestBodyLimitPrecedesParsers(t *testing.T) {
+	t.Run("authentication form", func(t *testing.T) {
+		srv, _, _ := newTestServer(t, sampleSnapshot(), "s3cret")
+		body := "ui_token=s3cret&padding=" + strings.Repeat("x", int(maxRequestBodyBytes))
+		w := do(t, srv.Handler(), http.MethodPost, "/kafka/thresholds",
+			map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, strings.NewReader(body))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("oversized unauthenticated form: %d", w.Code)
+		}
+	})
+
+	t.Run("open API JSON", func(t *testing.T) {
+		srv, _, st := newTestServer(t, sampleSnapshot(), "")
+		body := `{"topic":"events","threshold_bytes":1024,"padding":"` +
+			strings.Repeat("x", int(maxRequestBodyBytes)) + `"}`
+		w := do(t, srv.Handler(), http.MethodPost, "/kafka/api/thresholds", nil, strings.NewReader(body))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("oversized JSON body: %d", w.Code)
+		}
+		if _, ok := st.thresholds["events"]; ok {
+			t.Fatal("oversized JSON body reached the store")
+		}
+	})
+}
+
 func TestAPIThresholdsJSON(t *testing.T) {
 	srv, _, st := newTestServer(t, sampleSnapshot(), "")
 
