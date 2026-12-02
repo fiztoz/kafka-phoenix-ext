@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/fiztoz/kafka-phoenix-ext/internal/identity"
 	"github.com/fiztoz/kafka-phoenix-ext/internal/ops"
@@ -68,14 +69,18 @@ func (s *Server) callerAuth(scope string, next http.HandlerFunc) http.HandlerFun
 	}
 }
 
-// uiCredentialOK reports a valid UI_TOKEN as Bearer or session cookie.
+// uiCredentialOK reports a valid UI_TOKEN as Bearer or a valid session
+// cookie issued by the UI hand-off. The two are scoped apart on purpose: the
+// session credential is never accepted as the reusable bearer token, and the
+// reusable token is never accepted from a cookie — cookies only carry the
+// signed, expiring session (see newUISessionToken).
 func (s *Server) uiCredentialOK(r *http.Request) bool {
-	want := []byte(s.deps.UIToken)
-	if c, err := r.Cookie(uiCookieName); err == nil && subtle.ConstantTimeCompare([]byte(c.Value), want) == 1 {
+	if c, err := r.Cookie(uiCookieName); err == nil &&
+		validUISessionToken(s.uiSessionKey[:], c.Value, time.Now()) {
 		return true
 	}
 	got := bearerToken(r)
-	return got != "" && subtle.ConstantTimeCompare([]byte(got), want) == 1
+	return got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.deps.UIToken)) == 1
 }
 
 func unauthorized(w http.ResponseWriter) {

@@ -395,8 +395,9 @@ func TestV1IdentityNeverFallsBack(t *testing.T) {
 		bearerHeader(v1UIToken), nil), http.StatusOK, "ui token after identity refusal")
 }
 
-// TestV1UITokenAuth covers the local admin credential: Bearer, session
-// cookie, and the explicit refusal of ?ui_token= on the versioned API.
+// TestV1UITokenAuth covers the local admin credential: Bearer and the
+// signed session cookie, and the explicit refusal of ?ui_token= on the
+// versioned API.
 func TestV1UITokenAuth(t *testing.T) {
 	srv, _, _ := newV1(t, v1UIToken, "")
 	h := srv.Handler()
@@ -404,8 +405,20 @@ func TestV1UITokenAuth(t *testing.T) {
 	expectStatus(t, do(t, h, http.MethodGet, "/kafka/api/v1/whoami",
 		bearerHeader(v1UIToken), nil), http.StatusOK, "ui token bearer")
 
+	session, err := newUISessionToken(srv.uiSessionKey[:], time.Now().Add(uiSessionLifetime))
+	if err != nil {
+		t.Fatalf("mint session: %v", err)
+	}
 	expectStatus(t, doCookie(t, h, http.MethodGet, "/kafka/api/v1/whoami",
-		uiCookieName, v1UIToken), http.StatusOK, "ui token cookie")
+		uiCookieName, session), http.StatusOK, "ui session cookie")
+
+	// The reusable token is not accepted from a cookie, and the session
+	// credential is not accepted as the reusable bearer token: the two
+	// credentials are scoped apart.
+	expectStatus(t, doCookie(t, h, http.MethodGet, "/kafka/api/v1/whoami",
+		uiCookieName, v1UIToken), http.StatusUnauthorized, "raw token as cookie")
+	expectStatus(t, do(t, h, http.MethodGet, "/kafka/api/v1/whoami",
+		bearerHeader(session), nil), http.StatusUnauthorized, "session as bearer")
 
 	// Wrong credential values are 401.
 	expectStatus(t, do(t, h, http.MethodGet, "/kafka/api/v1/whoami",
@@ -423,6 +436,30 @@ func TestV1UITokenAuth(t *testing.T) {
 		http.StatusUnauthorized, "ui token in query")
 	expectStatus(t, do(t, h, http.MethodGet, "/kafka/api/v1/clusters?ui_token="+v1UIToken, nil, nil),
 		http.StatusUnauthorized, "ui token in query on clusters")
+}
+
+// TestV1SessionCookieFromHandOff: the session cookie the dashboard hand-off
+// actually issues authenticates the versioned API, keeping the documented
+// "kafka_ui_session cookie" contract working alongside gateway identity.
+func TestV1SessionCookieFromHandOff(t *testing.T) {
+	srv, _, _ := newV1(t, v1UIToken, "")
+	h := srv.Handler()
+
+	w := do(t, h, http.MethodGet, "/kafka/?ui_token="+v1UIToken, nil, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("hand-off: %d", w.Code)
+	}
+	var cookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == uiCookieName {
+			cookie = c
+		}
+	}
+	if cookie == nil {
+		t.Fatal("hand-off set no session cookie")
+	}
+	expectStatus(t, doCookie(t, h, http.MethodGet, "/kafka/api/v1/whoami",
+		uiCookieName, cookie.Value), http.StatusOK, "hand-off cookie on /api/v1")
 }
 
 // TestV1AnonymousOpenRead: with neither PHOENIX_IDENTITY_SECRET nor UI_TOKEN

@@ -119,6 +119,14 @@ service principal only need their own broker list.
 | `PHOENIX_EXTENSION_ID` | no | `kafka-phoenix-ext` | the `aud` the gateway must sign for: this extension's id in Phoenix's catalog |
 | `LOG_LEVEL` | no | `info` | slog level |
 
+When the UI token is set, a successful dashboard hand-off sets a signed,
+expiring session cookie. The cookie is marked secure, is script-inaccessible,
+is lax same-site, is path-scoped to `BASE_PATH`, and carries no reusable
+credential; it is never accepted as a bearer token. Because the cookie is
+always marked secure, serve the extension over HTTPS: TLS terminates at the
+Ingress (see [`deploy/manifests/ingress.yaml`](deploy/manifests/ingress.yaml))
+and the application never infers the request scheme from proxy headers.
+
 `KAFKA_SASL_*`, `KAFKA_TLS_*`, `KAFKA_TOPIC_FILTER` and
 `KAFKA_INCLUDE_INTERNAL` are shared defaults; prefix any of them with a
 cluster id to override it for that cluster (`KAFKA_SUMMIT_SASL_USERNAME`,
