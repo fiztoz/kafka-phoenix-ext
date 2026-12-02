@@ -147,7 +147,7 @@ func do(t *testing.T, h http.Handler, method, path string, header map[string]str
 	return w
 }
 
-func TestHealthOpenWithoutToken(t *testing.T) {
+func TestPublicHealthOpenAndCoarse(t *testing.T) {
 	srv, _, _ := newTestServer(t, sampleSnapshot(), "secret")
 
 	w := do(t, srv.Handler(), http.MethodGet, "/kafka/health/live", nil, nil)
@@ -165,7 +165,7 @@ func TestHealthOpenWithoutToken(t *testing.T) {
 	failing.LastError = "describe: cluster unreachable"
 	srv2, _, _ := newTestServer(t, failing, "secret")
 	w = do(t, srv2.Handler(), http.MethodGet, "/kafka/health/ready", nil, nil)
-	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "cluster unreachable") {
+	if w.Code != http.StatusServiceUnavailable || w.Body.String() != healthPollFailed {
 		t.Fatalf("ready failing: %d %q", w.Code, w.Body.String())
 	}
 }
@@ -174,7 +174,7 @@ func TestThresholdsHealth(t *testing.T) {
 	srv, _, _ := newTestServer(t, sampleSnapshot(), "")
 
 	w := do(t, srv.Handler(), http.MethodGet, "/kafka/health/thresholds", nil, nil)
-	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "orders") {
+	if w.Code != http.StatusServiceUnavailable || w.Body.String() != healthAlerting {
 		t.Fatalf("all: %d %q", w.Code, w.Body.String())
 	}
 
@@ -191,6 +191,36 @@ func TestThresholdsHealth(t *testing.T) {
 	w = do(t, srv.Handler(), http.MethodGet, "/kafka/health/thresholds/nope", nil, nil)
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("unknown topic: %d", w.Code)
+	}
+}
+
+func TestPerTopicHealthUsesUIAuth(t *testing.T) {
+	srv, _, _ := newTestServer(t, sampleSnapshot(), "secret")
+
+	for _, path := range []string{
+		"/kafka/health/thresholds/orders",
+		"/kafka/health/thresholds/nope",
+		"/kafka/health/c/default/thresholds/orders",
+		"/kafka/health/c/default/thresholds/nope",
+	} {
+		w := do(t, srv.Handler(), http.MethodGet, path, nil, nil)
+		if w.Code != http.StatusUnauthorized || w.Body.String() != "unauthorized\n" {
+			t.Fatalf("unauthenticated %s: %d %q", path, w.Code, w.Body.String())
+		}
+	}
+
+	headers := map[string]string{"Authorization": "Bearer secret"}
+	w := do(t, srv.Handler(), http.MethodGet, "/kafka/health/thresholds/orders", headers, nil)
+	if w.Code != http.StatusServiceUnavailable || w.Body.String() != healthAlerting {
+		t.Fatalf("authenticated alert: %d %q", w.Code, w.Body.String())
+	}
+	w = do(t, srv.Handler(), http.MethodGet, "/kafka/health/thresholds/events", headers, nil)
+	if w.Code != http.StatusOK || w.Body.String() != healthOK {
+		t.Fatalf("authenticated healthy topic: %d %q", w.Code, w.Body.String())
+	}
+	w = do(t, srv.Handler(), http.MethodGet, "/kafka/health/c/default/thresholds/orders", headers, nil)
+	if w.Code != http.StatusServiceUnavailable || w.Body.String() != healthAlerting {
+		t.Fatalf("authenticated cluster alert: %d %q", w.Code, w.Body.String())
 	}
 }
 
@@ -407,32 +437,38 @@ func TestHealthReplicasGrowthBrokers(t *testing.T) {
 	fs.set(bad)
 
 	w = do(t, srv.Handler(), http.MethodGet, "/kafka/health/replicas", nil, nil)
-	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "orders") {
+	if w.Code != http.StatusServiceUnavailable || w.Body.String() != healthAlerting {
 		t.Fatalf("replicas bad: %d %q", w.Code, w.Body.String())
 	}
 	w = do(t, srv.Handler(), http.MethodGet, "/kafka/health/growth", nil, nil)
-	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "events") {
+	if w.Code != http.StatusServiceUnavailable || w.Body.String() != healthAlerting {
 		t.Fatalf("growth bad: %d %q", w.Code, w.Body.String())
 	}
 	w = do(t, srv.Handler(), http.MethodGet, "/kafka/health/brokers", nil, nil)
-	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "broker 0") {
+	if w.Code != http.StatusServiceUnavailable || w.Body.String() != healthAlerting {
 		t.Fatalf("brokers bad: %d %q", w.Code, w.Body.String())
 	}
 }
 
-func TestHealthReadyClassifiesAuthErrors(t *testing.T) {
+func TestHealthReadyHidesBackendErrors(t *testing.T) {
 	failing := sampleSnapshot()
 	failing.PollOK = false
-	failing.LastError = "kafka: describe log dirs: CLUSTER_AUTHORIZATION_FAILED (31)"
-	srv, _, _ := newTestServer(t, failing, "")
+	const backendError = "kafka: describe log dirs: CLUSTER_AUTHORIZATION_FAILED (31)"
+	failing.LastError = backendError
+	srv, _, _ := newTestServer(t, failing, "secret")
 
 	w := do(t, srv.Handler(), http.MethodGet, "/kafka/health/ready", nil, nil)
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("ready: %d", w.Code)
 	}
-	body := w.Body.String()
-	if !strings.Contains(body, "missing ACLs") || strings.Contains(body, "unreachable") {
-		t.Fatalf("auth error must be classified, got %q", body)
+	if body := w.Body.String(); body != healthPollFailed {
+		t.Fatalf("auth error must be hidden, got %q", body)
+	}
+
+	w = do(t, srv.Handler(), http.MethodGet, "/kafka/api/topics",
+		map[string]string{"Authorization": "Bearer secret"}, nil)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), backendError) {
+		t.Fatalf("authenticated diagnostics missing: %d %q", w.Code, w.Body.String())
 	}
 }
 

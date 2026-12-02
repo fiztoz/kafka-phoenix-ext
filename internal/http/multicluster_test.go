@@ -273,8 +273,7 @@ func TestPerClusterHealthEndpoints(t *testing.T) {
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("summit ready = %d", w.Code)
 	}
-	// An ACL failure must never be reported as "unreachable".
-	if !strings.Contains(w.Body.String(), "missing ACLs") {
+	if w.Body.String() != healthPollFailed {
 		t.Fatalf("summit ready body = %q", w.Body.String())
 	}
 	// Legacy ready follows the legacy cluster (harbor), not the broken one.
@@ -287,8 +286,8 @@ func TestPerClusterHealthEndpoints(t *testing.T) {
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("clusters health = %d", w.Code)
 	}
-	if !strings.Contains(w.Body.String(), "summit") || strings.Contains(w.Body.String(), "harbor (") {
-		t.Fatalf("clusters health should name only summit: %q", w.Body.String())
+	if w.Body.String() != healthPollFailed {
+		t.Fatalf("clusters health must hide cluster details: %q", w.Body.String())
 	}
 }
 

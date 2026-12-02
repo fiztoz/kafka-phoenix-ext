@@ -52,7 +52,7 @@ make run
 # wallboard: http://localhost:8080/wallboard
 ```
 
-Health probes (always open, no UI token):
+Aggregate health probes (always open, no UI token):
 
 ```bash
 curl -s localhost:8080/health/live
@@ -114,7 +114,7 @@ service principal only need their own broker list.
 | `DATABASE_ENGINE` | no | inferred | `mariadb` \| `sqlite` |
 | `BASE_PATH` | no | `/kafka` | must equal the chart `path` value |
 | `LISTEN_ADDR` | no | `:8080` | non-root ports only in the container |
-| `UI_TOKEN` | no | — | optional bearer auth for dashboard/APIs (health stays open) |
+| `UI_TOKEN` | no | — | optional bearer auth for dashboard/APIs and per-topic health (aggregate health stays open) |
 | `LOG_LEVEL` | no | `info` | slog level |
 
 `KAFKA_SASL_*`, `KAFKA_TLS_*`, `KAFKA_TOPIC_FILTER` and
