@@ -149,11 +149,12 @@ func newMultiServer(t *testing.T, legacy string, snaps map[string]poller.Snapsho
 	src := newMultiSource(order, snaps)
 	st := newMultiStore()
 	srv, err := New(Deps{
-		BasePath:      "/kafka",
-		Clusters:      src,
-		Store:         st,
-		Log:           slog.New(slog.DiscardHandler),
-		LegacyCluster: legacy,
+		BasePath:          "/kafka",
+		UnsafeAllowNoAuth: true,
+		Clusters:          src,
+		Store:             st,
+		Log:               slog.New(slog.DiscardHandler),
+		LegacyCluster:     legacy,
 	})
 	if err != nil {
 		t.Fatalf("new server: %v", err)

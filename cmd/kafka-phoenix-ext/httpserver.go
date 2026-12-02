@@ -12,11 +12,12 @@ import (
 // newHTTPServer wires the dashboard/API server deps from environment config.
 func newHTTPServer(cfg *config.Config, m *poller.Manager, st store.Store, log *slog.Logger) (*srvhttp.Server, error) {
 	return srvhttp.New(srvhttp.Deps{
-		BasePath:      cfg.BasePath,
-		UIToken:       cfg.UIToken,
-		Clusters:      m,
-		Store:         st,
-		Log:           log,
-		LegacyCluster: cfg.LegacyCluster,
+		BasePath:          cfg.BasePath,
+		UIToken:           cfg.UIToken,
+		UnsafeAllowNoAuth: cfg.UIUnsafeAllowNoAuth,
+		Clusters:          m,
+		Store:             st,
+		Log:               log,
+		LegacyCluster:     cfg.LegacyCluster,
 	})
 }

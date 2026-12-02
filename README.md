@@ -114,7 +114,8 @@ service principal only need their own broker list.
 | `DATABASE_ENGINE` | no | inferred | `mariadb` \| `sqlite` |
 | `BASE_PATH` | no | `/kafka` | must equal the chart `path` value |
 | `LISTEN_ADDR` | no | `:8080` | non-root ports only in the container |
-| `UI_TOKEN` | no | — | optional bearer auth for dashboard/APIs (health stays open) |
+| `UI_TOKEN` | no | — | bearer auth for dashboard/APIs; without it protected routes return 503 (health stays open) |
+| `UI_UNSAFE_ALLOW_NO_AUTH` | no | `false` | development-only opt-in to a tokenless UI; accepted only on a loopback `LISTEN_ADDR` |
 | `LOG_LEVEL` | no | `info` | slog level |
 
 `KAFKA_SASL_*`, `KAFKA_TLS_*`, `KAFKA_TOPIC_FILTER` and
@@ -181,12 +182,15 @@ export DATABASE_ENGINE=sqlite
 export KAFKA_POLL_INTERVAL=1m
 export BASE_PATH=/kafka
 export LISTEN_ADDR=127.0.0.1:8080
+export UI_UNSAFE_ALLOW_NO_AUTH=true
 make run
 ```
 
 Open `http://localhost:8080/kafka/` for the overview, then select a cluster.
 The two dashboards are `/kafka/c/harbor` and `/kafka/c/summit`. On a fresh
-process, readiness remains 503 until each cluster has a successful poll.
+process, readiness remains 503 until each cluster has a successful poll. The
+unsafe UI opt-in is limited to this loopback-only development example; use a
+Secret-backed `UI_TOKEN` for every network-reachable deployment.
 
 ### 3. Configure SASL/TLS for Kubernetes
 
@@ -203,6 +207,7 @@ normal secret-management workflow; do **not** commit credential values:
 | `kafka-harbor-client` | `username`, `password`, `ca.pem` | harbor SASL principal and PEM CA bundle |
 | `kafka-summit-client` | `username`, `password`, `ca.pem` | summit SASL principal and PEM CA bundle |
 | `kafka-phoenix-ext-db` | `dsn` | dedicated MariaDB schema DSN |
+| `kafka-phoenix-ext` | `ui-token` | dashboard/API bearer token shared with Phoenix |
 
 ```yaml
 env:
@@ -252,6 +257,11 @@ env:
       secretKeyRef:
         name: kafka-phoenix-ext-db
         key: dsn
+  - name: UI_TOKEN
+    valueFrom:
+      secretKeyRef:
+        name: kafka-phoenix-ext
+        key: ui-token
   - name: DATABASE_ENGINE
     value: "mariadb"
   - name: BASE_PATH
@@ -264,10 +274,12 @@ Remove any old `KAFKA_BROKERS` entry, including one injected through `envFrom`;
 it cannot coexist with `KAFKA_CLUSTERS`. Keep pod liveness/readiness probes on
 `/kafka/health/live` (Phoenix chart: `readinessPath: /health/live`) so one
 Kafka outage does not remove the cached dashboard from the Service.
-For production access, set `UI_TOKEN` through a Secret reference and use the
-same token in the Phoenix extension integration. Without it, dashboards,
-APIs, and threshold mutations are open. Health endpoints remain unauthenticated
-by design; restrict their exposure with your Ingress/firewall policy.
+Set `UI_TOKEN` through a Secret reference and use the same token in the Phoenix
+extension integration. Without it, dashboard, API, and threshold routes fail
+closed with 503. Health endpoints remain unauthenticated by design; restrict
+their exposure with your Ingress/firewall policy. Tokenless UI access requires
+the explicit `UI_UNSAFE_ALLOW_NO_AUTH=true` development opt-in and a loopback
+`LISTEN_ADDR`.
 
 If both clusters really share a principal, use shared
 `KAFKA_SASL_USERNAME`/`KAFKA_SASL_PASSWORD` Secret references instead of
@@ -300,8 +312,9 @@ curl -i http://localhost:8080/kafka/health/c/summit/ready
 
 `live` checks the process only. `ready` checks the selected cluster's polling
 status; `clusters` is 503 if any configured cluster's latest poll failed or
-has not succeeded yet. These health endpoints stay open even with `UI_TOKEN`
-configured; dashboard and API requests require authentication when it is set.
+has not succeeded yet. These health endpoints stay open; dashboard and API
+requests require authentication unless loopback development mode is explicitly
+enabled.
 
 Create separate Phoenix HTTP monitors for each cluster rather than relying
 on the legacy unprefixed routes:

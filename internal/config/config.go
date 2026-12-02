@@ -10,6 +10,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"regexp"
 	"strings"
 	"time"
@@ -76,7 +77,10 @@ type Config struct {
 	DatabaseEngine string // mariadb | sqlite; inferred when empty
 	BasePath       string
 	UIToken        string
-	LogLevel       string
+	// UIUnsafeAllowNoAuth is an explicit development-only escape hatch. Load
+	// only permits it with an empty UI token on a loopback listener.
+	UIUnsafeAllowNoAuth bool
+	LogLevel            string
 }
 
 // Lookup returns the cluster with the given id.
@@ -113,12 +117,13 @@ type envSurface struct {
 	BrokerSkewPct  int   `env:"KAFKA_BROKER_SKEW_PCT" envDefault:"60"`
 	BrokerMaxBytes int64 `env:"KAFKA_BROKER_MAX_BYTES" envDefault:"0"`
 
-	ListenAddr     string `env:"LISTEN_ADDR" envDefault:":8080"`
-	DatabaseDSN    string `env:"DATABASE_DSN,required"` // MariaDB DSN or file:/data/kafka-phoenix-ext.db
-	DatabaseEngine string `env:"DATABASE_ENGINE"`       // mariadb | sqlite; inferred when empty
-	BasePath       string `env:"BASE_PATH" envDefault:"/kafka"`
-	UIToken        string `env:"UI_TOKEN"`
-	LogLevel       string `env:"LOG_LEVEL" envDefault:"info"`
+	ListenAddr          string `env:"LISTEN_ADDR" envDefault:":8080"`
+	DatabaseDSN         string `env:"DATABASE_DSN,required"` // MariaDB DSN or file:/data/kafka-phoenix-ext.db
+	DatabaseEngine      string `env:"DATABASE_ENGINE"`       // mariadb | sqlite; inferred when empty
+	BasePath            string `env:"BASE_PATH" envDefault:"/kafka"`
+	UIToken             string `env:"UI_TOKEN"`
+	UIUnsafeAllowNoAuth bool   `env:"UI_UNSAFE_ALLOW_NO_AUTH" envDefault:"false"`
+	LogLevel            string `env:"LOG_LEVEL" envDefault:"info"`
 }
 
 // clusterEnv holds the KAFKA_<ID>_* overrides. Pointers and empty strings
@@ -148,15 +153,16 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		PollInterval:   raw.PollInterval,
-		KafkaTimeout:   raw.KafkaTimeout,
-		BrokerSkewPct:  raw.BrokerSkewPct,
-		BrokerMaxBytes: raw.BrokerMaxBytes,
-		ListenAddr:     strings.TrimSpace(raw.ListenAddr),
-		DatabaseDSN:    strings.TrimSpace(raw.DatabaseDSN),
-		DatabaseEngine: strings.ToLower(strings.TrimSpace(raw.DatabaseEngine)),
-		UIToken:        raw.UIToken,
-		LogLevel:       strings.TrimSpace(raw.LogLevel),
+		PollInterval:        raw.PollInterval,
+		KafkaTimeout:        raw.KafkaTimeout,
+		BrokerSkewPct:       raw.BrokerSkewPct,
+		BrokerMaxBytes:      raw.BrokerMaxBytes,
+		ListenAddr:          strings.TrimSpace(raw.ListenAddr),
+		DatabaseDSN:         strings.TrimSpace(raw.DatabaseDSN),
+		DatabaseEngine:      strings.ToLower(strings.TrimSpace(raw.DatabaseEngine)),
+		UIToken:             raw.UIToken,
+		UIUnsafeAllowNoAuth: raw.UIUnsafeAllowNoAuth,
+		LogLevel:            strings.TrimSpace(raw.LogLevel),
 	}
 
 	ids, err := parseClusterIDs(raw.ClusterList)
@@ -207,6 +213,9 @@ func Load() (*Config, error) {
 	if cfg.BrokerMaxBytes < 0 {
 		return nil, fmt.Errorf("config: KAFKA_BROKER_MAX_BYTES must be >= 0 (0 disables), got %d", cfg.BrokerMaxBytes)
 	}
+	if cfg.UIToken == "" && cfg.UIUnsafeAllowNoAuth && !isLoopbackListenAddr(cfg.ListenAddr) {
+		return nil, fmt.Errorf("config: UI_UNSAFE_ALLOW_NO_AUTH requires a loopback LISTEN_ADDR when UI_TOKEN is empty")
+	}
 
 	cfg.BasePath = normalizeBasePath(raw.BasePath)
 
@@ -223,6 +232,19 @@ func Load() (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // parseClusterIDs splits and validates KAFKA_CLUSTERS.

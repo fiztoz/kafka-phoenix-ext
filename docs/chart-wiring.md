@@ -31,6 +31,11 @@ extensions:
           secretKeyRef:
             name: kafka-phoenix-ext
             key: sasl-password
+      - name: UI_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: kafka-phoenix-ext
+            key: ui-token
       - name: KAFKA_TLS_ENABLED
         value: "true"
       - name: KAFKA_TLS_CA
@@ -42,8 +47,9 @@ extensions:
 
 Create those Secrets before install. `kafka-phoenix-ext-db` key `dsn` is a
 MariaDB DSN whose database is `kafka_usage` (see `deploy/grants.sql`).
-`kafka-phoenix-ext` key `sasl-password` is the SASL password. Do not put
-either value in `values.yaml`.
+`kafka-phoenix-ext` keys `sasl-password` and `ui-token` are the SASL password
+and dashboard/API bearer token. Configure Phoenix to hand off the same UI
+token, and do not put any of these secret values in `values.yaml`.
 
 ## Ops notes
 

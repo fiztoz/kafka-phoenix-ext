@@ -1,7 +1,7 @@
 # kafka-phoenix-ext Deployment — separate pod, never a Phoenix sidecar.
 # Adjust namespace, image tag, Kafka cluster env and resource values before
 # applying. Expected secrets:
-#   kafka-phoenix-ext    (key sasl-password)
+#   kafka-phoenix-ext    (keys sasl-password, ui-token)
 #   kafka-phoenix-ext-db (key dsn)
 apiVersion: apps/v1
 kind: Deployment
@@ -61,6 +61,11 @@ spec:
                 secretKeyRef:
                   name: kafka-phoenix-ext-db
                   key: dsn
+            - name: UI_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kafka-phoenix-ext
+                  key: ui-token
             - name: BASE_PATH
               value: /kafka
             - name: LISTEN_ADDR
