@@ -15,7 +15,9 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -179,7 +181,10 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 	mux.HandleFunc("GET "+p+"/api/v1/c/{cluster}/topics", read(s.handleV1Topics))
 	mux.HandleFunc("GET "+p+"/api/v1/c/{cluster}/topics/{topic}", read(s.handleV1Topic))
 	mux.HandleFunc("GET "+p+"/api/v1/c/{cluster}/brokers", read(s.handleV1Brokers))
-	mux.HandleFunc("POST "+p+"/api/v1/c/{cluster}/thresholds", write(s.handleV1SetThreshold))
+	// The threshold write carries one small JSON object; bound the body
+	// before callerAuth or decoding, like the legacy /api/thresholds routes.
+	mux.HandleFunc("POST "+p+"/api/v1/c/{cluster}/thresholds",
+		s.securityHeaders(limitThresholdBody(s.callerAuth(identity.ScopeWrite, s.handleV1SetThreshold))))
 	mux.HandleFunc("DELETE "+p+"/api/v1/c/{cluster}/thresholds/{topic}", write(s.handleV1DeleteThreshold))
 	// MCP checks per-tool scopes itself; callerAuth only requires a caller.
 	// GET/DELETE reach the handler so the SDK can answer the transport's 405.
@@ -196,12 +201,12 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 		mux.HandleFunc("GET "+cp+"/wallboard", s.securityHeaders(s.uiAuth(scoped(id, s.handleWallboard))))
 		mux.HandleFunc("GET "+cp+"/topic/{name}", s.securityHeaders(s.uiAuth(scoped(id, s.handleTopicPage))))
 		mux.HandleFunc("GET "+cp+"/broker/{broker}", s.securityHeaders(s.uiAuth(scoped(id, s.handleBrokerPage))))
-		mux.HandleFunc("POST "+cp+"/thresholds", s.securityHeaders(s.uiAuth(scoped(id, s.handleThresholdForm))))
-		mux.HandleFunc("POST "+cp+"/thresholds/delete", s.securityHeaders(s.uiAuth(scoped(id, s.handleThresholdDeleteForm))))
+		mux.HandleFunc("POST "+cp+"/thresholds", s.securityHeaders(limitThresholdBody(s.uiAuth(scoped(id, s.handleThresholdForm)))))
+		mux.HandleFunc("POST "+cp+"/thresholds/delete", s.securityHeaders(limitThresholdBody(s.uiAuth(scoped(id, s.handleThresholdDeleteForm)))))
 		mux.HandleFunc("GET "+cp+"/api/topics", s.securityHeaders(s.uiAuth(scoped(id, s.handleAPITopics))))
 		mux.HandleFunc("GET "+cp+"/api/topics/{topic}", s.securityHeaders(s.uiAuth(scoped(id, s.handleAPITopic))))
 		mux.HandleFunc("GET "+cp+"/api/brokers", s.securityHeaders(s.uiAuth(scoped(id, s.handleAPIBrokers))))
-		mux.HandleFunc("POST "+cp+"/api/thresholds", s.securityHeaders(s.uiAuth(scoped(id, s.handleAPISetThreshold))))
+		mux.HandleFunc("POST "+cp+"/api/thresholds", s.securityHeaders(limitThresholdBody(s.uiAuth(scoped(id, s.handleAPISetThreshold)))))
 		mux.HandleFunc("DELETE "+cp+"/api/thresholds/{topic}", s.securityHeaders(s.uiAuth(scoped(id, s.handleAPIDeleteThreshold))))
 
 		// Per-cluster Phoenix monitors. Always open: Phoenix HTTP monitors
@@ -221,12 +226,12 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 		mux.HandleFunc("GET "+p+"/wallboard", s.securityHeaders(s.uiAuth(scoped(legacy, s.handleWallboard))))
 		mux.HandleFunc("GET "+p+"/topic/{name}", s.securityHeaders(s.uiAuth(scoped(legacy, s.handleTopicPage))))
 		mux.HandleFunc("GET "+p+"/broker/{broker}", s.securityHeaders(s.uiAuth(scoped(legacy, s.handleBrokerPage))))
-		mux.HandleFunc("POST "+p+"/thresholds", s.securityHeaders(s.uiAuth(scoped(legacy, s.handleThresholdForm))))
-		mux.HandleFunc("POST "+p+"/thresholds/delete", s.securityHeaders(s.uiAuth(scoped(legacy, s.handleThresholdDeleteForm))))
+		mux.HandleFunc("POST "+p+"/thresholds", s.securityHeaders(limitThresholdBody(s.uiAuth(scoped(legacy, s.handleThresholdForm)))))
+		mux.HandleFunc("POST "+p+"/thresholds/delete", s.securityHeaders(limitThresholdBody(s.uiAuth(scoped(legacy, s.handleThresholdDeleteForm)))))
 		mux.HandleFunc("GET "+p+"/api/topics", s.securityHeaders(s.uiAuth(scoped(legacy, s.handleAPITopics))))
 		mux.HandleFunc("GET "+p+"/api/topics/{topic}", s.securityHeaders(s.uiAuth(scoped(legacy, s.handleAPITopic))))
 		mux.HandleFunc("GET "+p+"/api/brokers", s.securityHeaders(s.uiAuth(scoped(legacy, s.handleAPIBrokers))))
-		mux.HandleFunc("POST "+p+"/api/thresholds", s.securityHeaders(s.uiAuth(scoped(legacy, s.handleAPISetThreshold))))
+		mux.HandleFunc("POST "+p+"/api/thresholds", s.securityHeaders(limitThresholdBody(s.uiAuth(scoped(legacy, s.handleAPISetThreshold)))))
 		mux.HandleFunc("DELETE "+p+"/api/thresholds/{topic}", s.securityHeaders(s.uiAuth(scoped(legacy, s.handleAPIDeleteThreshold))))
 
 		mux.HandleFunc("GET "+p+"/health/ready", s.securityHeaders(scoped(legacy, s.handleReady)))
@@ -250,6 +255,35 @@ func (s *Server) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 		h.Set("Cache-Control", "no-store")
 		next(w, r)
 	}
+}
+
+const maxThresholdRequestBodyBytes int64 = 4 << 10
+
+// limitThresholdBody bounds threshold mutation bodies before authentication
+// or endpoint parsing can consume attacker-controlled input.
+func limitThresholdBody(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > maxThresholdRequestBodyBytes {
+			writeRequestTooLarge(w, r)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxThresholdRequestBodyBytes)
+		next(w, r)
+	}
+}
+
+func requestBodyTooLarge(err error) bool {
+	var maxBytesErr *http.MaxBytesError
+	return errors.As(err, &maxBytesErr)
+}
+
+func writeRequestTooLarge(w http.ResponseWriter, r *http.Request) {
+	if strings.Contains(r.URL.Path, "/api/") ||
+		strings.Contains(r.Header.Get("Accept"), "application/json") {
+		writeJSONErr(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 }
 
 // uiAuth guards dashboard/API/form routes when UI_TOKEN is configured.
@@ -277,9 +311,7 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		got := bearerToken(r)
 		if got == "" {
-			if err := r.ParseForm(); err == nil {
-				got = r.Form.Get("ui_token")
-			}
+			got = r.URL.Query().Get("ui_token")
 		}
 		if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
 			if strings.Contains(r.URL.Path, "/api/") ||
@@ -560,9 +592,28 @@ func (s *Server) handleAPIBrokers(w http.ResponseWriter, r *http.Request, cluste
 type thresholdRequest = ops.ThresholdRequest
 
 func (s *Server) handleAPISetThreshold(w http.ResponseWriter, r *http.Request, cluster string) {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeJSONErr(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
+
 	var body thresholdRequest
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(&body); err != nil {
+		if requestBodyTooLarge(err) {
+			writeRequestTooLarge(w, r)
+			return
+		}
 		writeJSONErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		if requestBodyTooLarge(err) {
+			writeRequestTooLarge(w, r)
+			return
+		}
+		writeJSONErr(w, http.StatusBadRequest, "body must contain one JSON object")
 		return
 	}
 	if err := s.ops.SetThreshold(r.Context(), cluster, body); err != nil {

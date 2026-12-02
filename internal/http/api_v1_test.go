@@ -836,6 +836,65 @@ func TestV1SetThresholdErrors(t *testing.T) {
 	}
 }
 
+// TestV1ThresholdRequestBodyLimit: the versioned threshold write carries the
+// same body guarantees as the legacy JSON API — bounded before callerAuth and
+// before decoding, one JSON object only.
+func TestV1ThresholdRequestBodyLimit(t *testing.T) {
+	srv, _, st := newV1(t, "", v1Secret)
+	h := srv.Handler()
+	write := identityHeader(t, v1WritePrincipal())
+	oversized := `{"topic":"orders","threshold_bytes":1024,"padding":"` +
+		strings.Repeat("x", int(maxThresholdRequestBodyBytes)) + `"}`
+
+	t.Run("oversized write", func(t *testing.T) {
+		w := do(t, h, http.MethodPost, "/kafka/api/v1/c/east/thresholds", write, strings.NewReader(oversized))
+		expectStatus(t, w, http.StatusRequestEntityTooLarge, "oversized write")
+		if len(st.clusterRows("east")) != 0 {
+			t.Fatal("oversized write stored a threshold")
+		}
+	})
+
+	t.Run("streamed write", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/kafka/api/v1/c/east/thresholds", strings.NewReader(oversized))
+		req.ContentLength = -1
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range write {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		expectStatus(t, w, http.StatusRequestEntityTooLarge, "streamed oversized write")
+		if len(st.clusterRows("east")) != 0 {
+			t.Fatal("streamed oversized write stored a threshold")
+		}
+	})
+
+	t.Run("before authentication", func(t *testing.T) {
+		w := do(t, h, http.MethodPost, "/kafka/api/v1/c/east/thresholds", nil, strings.NewReader(oversized))
+		expectStatus(t, w, http.StatusRequestEntityTooLarge, "unauthenticated oversized write")
+	})
+
+	t.Run("non-JSON content type", func(t *testing.T) {
+		hdr := identityHeader(t, v1WritePrincipal())
+		hdr["Content-Type"] = "text/plain"
+		w := do(t, h, http.MethodPost, "/kafka/api/v1/c/east/thresholds",
+			hdr, strings.NewReader(`{"topic":"orders","threshold_bytes":1024}`))
+		expectStatus(t, w, http.StatusUnsupportedMediaType, "non-JSON content type")
+		if len(st.clusterRows("east")) != 0 {
+			t.Fatal("non-JSON content type stored a threshold")
+		}
+	})
+
+	t.Run("trailing object", func(t *testing.T) {
+		w := do(t, h, http.MethodPost, "/kafka/api/v1/c/east/thresholds", write,
+			strings.NewReader(`{"topic":"orders","threshold_bytes":16384}{"topic":"orders","threshold_bytes":32768}`))
+		expectStatus(t, w, http.StatusBadRequest, "trailing JSON")
+		if len(st.clusterRows("east")) != 0 {
+			t.Fatal("trailing JSON stored a threshold")
+		}
+	})
+}
+
 func TestV1DeleteThreshold(t *testing.T) {
 	srv, _, st := newV1(t, "", v1Secret)
 	h := srv.Handler()
