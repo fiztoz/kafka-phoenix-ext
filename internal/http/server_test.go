@@ -136,7 +136,7 @@ func sampleSnapshot() poller.Snapshot {
 func do(t *testing.T, h http.Handler, method, path string, header map[string]string, body io.Reader) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, path, body)
-	if body != nil && !strings.Contains(path, "/thresholds") {
+	if body != nil && (!strings.Contains(path, "/thresholds") || strings.Contains(path, "/api/thresholds")) {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	for k, v := range header {
@@ -145,6 +145,16 @@ func do(t *testing.T, h http.Handler, method, path string, header map[string]str
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	return w
+}
+
+type trackingReader struct {
+	io.Reader
+	read bool
+}
+
+func (r *trackingReader) Read(p []byte) (int, error) {
+	r.read = true
+	return r.Reader.Read(p)
 }
 
 func TestHealthOpenWithoutToken(t *testing.T) {
@@ -254,6 +264,23 @@ func TestAPIThresholdsJSON(t *testing.T) {
 		t.Fatal("threshold not stored")
 	}
 
+	// A second JSON value is rejected before the first value can be stored.
+	w = do(t, srv.Handler(), http.MethodPost, "/kafka/api/thresholds",
+		nil, strings.NewReader(`{"topic":"events","threshold_bytes":2048}{"topic":"events","threshold_bytes":4096}`))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON: %d", w.Code)
+	}
+	if got := st.thresholds["events"].ThresholdBytes; got != 1024 {
+		t.Fatalf("trailing JSON changed threshold to %d", got)
+	}
+
+	// Non-JSON media types are rejected without decoding the body.
+	w = do(t, srv.Handler(), http.MethodPost, "/kafka/api/thresholds",
+		map[string]string{"Content-Type": "text/plain"}, strings.NewReader(`{"topic":"events","threshold_bytes":2048}`))
+	if w.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("non-JSON content type: %d", w.Code)
+	}
+
 	// Unknown topic → 404.
 	w = do(t, srv.Handler(), http.MethodPost, "/kafka/api/thresholds",
 		nil, strings.NewReader(`{"topic":"typo","threshold_bytes":1024}`))
@@ -282,6 +309,68 @@ func TestAPIThresholdsJSON(t *testing.T) {
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("invalid JSON: %d", w.Code)
 	}
+}
+
+func TestThresholdRequestBodyLimit(t *testing.T) {
+	t.Run("tokenless JSON API", func(t *testing.T) {
+		srv, _, st := newTestServer(t, sampleSnapshot(), "")
+		body := `{"topic":"events","threshold_bytes":1024,"padding":"` +
+			strings.Repeat("x", int(maxThresholdRequestBodyBytes)) + `"}`
+		w := do(t, srv.Handler(), http.MethodPost, "/kafka/api/thresholds", nil, strings.NewReader(body))
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized JSON: %d %s", w.Code, w.Body.String())
+		}
+		if _, ok := st.thresholds["events"]; ok {
+			t.Fatal("oversized JSON stored a threshold")
+		}
+	})
+
+	t.Run("streamed JSON API", func(t *testing.T) {
+		srv, _, st := newTestServer(t, sampleSnapshot(), "")
+		body := `{"topic":"events","threshold_bytes":1024,"padding":"` +
+			strings.Repeat("x", int(maxThresholdRequestBodyBytes)) + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/kafka/api/thresholds", strings.NewReader(body))
+		req.ContentLength = -1
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("streamed oversized JSON: %d %s", w.Code, w.Body.String())
+		}
+		if _, ok := st.thresholds["events"]; ok {
+			t.Fatal("streamed oversized JSON stored a threshold")
+		}
+	})
+
+	t.Run("before form authentication", func(t *testing.T) {
+		srv, _, st := newTestServer(t, sampleSnapshot(), "s3cret")
+		form := "ui_token=s3cret&topic=events&threshold_bytes=1024&padding=" +
+			strings.Repeat("x", int(maxThresholdRequestBodyBytes))
+		w := do(t, srv.Handler(), http.MethodPost, "/kafka/thresholds",
+			map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, strings.NewReader(form))
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized form: %d %s", w.Code, w.Body.String())
+		}
+		if _, ok := st.thresholds["events"]; ok {
+			t.Fatal("oversized form stored a threshold")
+		}
+	})
+
+	t.Run("streamed unauthenticated form", func(t *testing.T) {
+		srv, _, _ := newTestServer(t, sampleSnapshot(), "s3cret")
+		body := &trackingReader{Reader: strings.NewReader("ui_token=s3cret&" +
+			strings.Repeat("padding=x&", int(maxThresholdRequestBodyBytes)))}
+		req := httptest.NewRequest(http.MethodPost, "/kafka/thresholds", body)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated streamed form: %d %s", w.Code, w.Body.String())
+		}
+		if body.read {
+			t.Fatal("authentication read the streamed form body")
+		}
+	})
 }
 
 func TestDashboardAndTopicPages(t *testing.T) {
