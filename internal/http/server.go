@@ -55,8 +55,9 @@ func (s *Server) refreshThresholds(r *http.Request, cluster string) {
 
 // Deps wires the server.
 type Deps struct {
-	BasePath string // e.g. "/kafka"; "/" for local dev
-	UIToken  string // empty = UI open (health is always open)
+	BasePath          string // e.g. "/kafka"; "/" for local dev
+	UIToken           string // empty = protected UI routes unavailable by default
+	UnsafeAllowNoAuth bool   // explicit loopback-development opt-in; health is always open
 	// Identity verifies X-Phoenix-Identity from the Phoenix extension
 	// gateway; nil means the header is refused (PHOENIX_IDENTITY_SECRET
 	// unset). See callerAuth.
@@ -181,7 +182,7 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 
 	for _, id := range s.deps.Clusters.Clusters() {
 		cp := p + "/c/" + id
-		// UI-token-guarded routes (open when UI_TOKEN is empty).
+		// UI-token-guarded routes (fail closed when UI_TOKEN is empty).
 		mux.HandleFunc("GET "+cp, s.securityHeaders(s.uiAuth(scoped(id, s.handleDashboard))))
 		mux.HandleFunc("GET "+cp+"/", s.securityHeaders(s.uiAuth(scoped(id, s.handleDashboard))))
 		mux.HandleFunc("GET "+cp+"/wallboard", s.securityHeaders(s.uiAuth(scoped(id, s.handleWallboard))))
@@ -243,7 +244,8 @@ func (s *Server) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// uiAuth guards dashboard/API/form routes when UI_TOKEN is configured.
+// uiAuth guards dashboard/API/form routes. A missing UI_TOKEN fails closed
+// unless the explicit isolated-development escape hatch is enabled.
 // Health endpoints are deliberately NOT behind this guard: Phoenix HTTP
 // monitors hit them without a Bearer token.
 //
@@ -257,7 +259,16 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		want := s.deps.UIToken
 		if want == "" {
-			next(w, r)
+			if s.deps.UnsafeAllowNoAuth {
+				next(w, r)
+				return
+			}
+			if strings.Contains(r.URL.Path, "/api/") ||
+				strings.Contains(r.Header.Get("Accept"), "application/json") {
+				writeJSONErr(w, http.StatusServiceUnavailable, "UI authentication is not configured")
+				return
+			}
+			http.Error(w, "UI authentication is not configured", http.StatusServiceUnavailable)
 			return
 		}
 		// Session cookie from an earlier hand-off.

@@ -16,14 +16,15 @@ var version = "dev"
 // newHTTPServer wires the dashboard/API server deps from environment config.
 func newHTTPServer(cfg *config.Config, m *poller.Manager, st store.Store, log *slog.Logger) (*srvhttp.Server, error) {
 	deps := srvhttp.Deps{
-		BasePath:      cfg.BasePath,
-		UIToken:       cfg.UIToken,
-		Version:       version,
-		ExtensionID:   cfg.PhoenixExtensionID,
-		Clusters:      m,
-		Store:         st,
-		Log:           log,
-		LegacyCluster: cfg.LegacyCluster,
+		BasePath:          cfg.BasePath,
+		UIToken:           cfg.UIToken,
+		UnsafeAllowNoAuth: cfg.UIUnsafeAllowNoAuth,
+		Version:           version,
+		ExtensionID:       cfg.PhoenixExtensionID,
+		Clusters:          m,
+		Store:             st,
+		Log:               log,
+		LegacyCluster:     cfg.LegacyCluster,
 	}
 	if cfg.PhoenixIdentitySecret != "" {
 		v, err := identity.NewVerifier(cfg.PhoenixIdentitySecret, cfg.PhoenixExtensionID)

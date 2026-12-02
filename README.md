@@ -114,7 +114,8 @@ service principal only need their own broker list.
 | `DATABASE_ENGINE` | no | inferred | `mariadb` \| `sqlite` |
 | `BASE_PATH` | no | `/kafka` | must equal the chart `path` value |
 | `LISTEN_ADDR` | no | `:8080` | non-root ports only in the container |
-| `UI_TOKEN` | no | — | optional bearer auth for dashboard/APIs (health stays open) |
+| `UI_TOKEN` | no | — | bearer auth for dashboard/APIs; without it protected routes return 503 (health stays open) |
+| `UI_UNSAFE_ALLOW_NO_AUTH` | no | `false` | development-only opt-in to a tokenless UI and anonymous `/api/v1`/`/mcp` reads (writes still refused); accepted only on a loopback `LISTEN_ADDR` |
 | `PHOENIX_IDENTITY_SECRET` | no | empty | HS256 secret (≥ 32 bytes) shared with the Phoenix extension gateway; verifies `X-Phoenix-Identity` on `/api/v1` and `/mcp`. Empty refuses that header. See [API & MCP](#api--mcp) |
 | `PHOENIX_EXTENSION_ID` | no | `kafka-phoenix-ext` | the `aud` the gateway must sign for: this extension's id in Phoenix's catalog |
 | `LOG_LEVEL` | no | `info` | slog level |
@@ -183,12 +184,15 @@ export DATABASE_ENGINE=sqlite
 export KAFKA_POLL_INTERVAL=1m
 export BASE_PATH=/kafka
 export LISTEN_ADDR=127.0.0.1:8080
+export UI_UNSAFE_ALLOW_NO_AUTH=true
 make run
 ```
 
 Open `http://localhost:8080/kafka/` for the overview, then select a cluster.
 The two dashboards are `/kafka/c/harbor` and `/kafka/c/summit`. On a fresh
-process, readiness remains 503 until each cluster has a successful poll.
+process, readiness remains 503 until each cluster has a successful poll. The
+unsafe UI opt-in is limited to this loopback-only development example; use a
+Secret-backed `UI_TOKEN` for every network-reachable deployment.
 
 ### 3. Configure SASL/TLS for Kubernetes
 
@@ -205,6 +209,7 @@ normal secret-management workflow; do **not** commit credential values:
 | `kafka-harbor-client` | `username`, `password`, `ca.pem` | harbor SASL principal and PEM CA bundle |
 | `kafka-summit-client` | `username`, `password`, `ca.pem` | summit SASL principal and PEM CA bundle |
 | `kafka-phoenix-ext-db` | `dsn` | dedicated MariaDB schema DSN |
+| `kafka-phoenix-ext` | `ui-token`, `phoenix-identity-secret` (optional) | dashboard/API bearer token shared with Phoenix; optional gateway identity signing secret |
 
 ```yaml
 env:
@@ -254,6 +259,11 @@ env:
       secretKeyRef:
         name: kafka-phoenix-ext-db
         key: dsn
+  - name: UI_TOKEN
+    valueFrom:
+      secretKeyRef:
+        name: kafka-phoenix-ext
+        key: ui-token
   - name: DATABASE_ENGINE
     value: "mariadb"
   - name: BASE_PATH
@@ -266,12 +276,14 @@ Remove any old `KAFKA_BROKERS` entry, including one injected through `envFrom`;
 it cannot coexist with `KAFKA_CLUSTERS`. Keep pod liveness/readiness probes on
 `/kafka/health/live` (Phoenix chart: `readinessPath: /health/live`) so one
 Kafka outage does not remove the cached dashboard from the Service.
-For production access, set `UI_TOKEN` through a Secret reference and use the
-same token in the Phoenix extension integration. Without it, dashboards,
-APIs, and threshold mutations are open. Health endpoints remain unauthenticated
-by design; restrict their exposure with your Ingress/firewall policy.
-`PHOENIX_IDENTITY_SECRET` is a separate, optional credential that only affects
-`/api/v1` and `/mcp`; see [API & MCP](#api--mcp).
+Set `UI_TOKEN` through a Secret reference and use the same token in the Phoenix
+extension integration. Without it, dashboard, API, and threshold routes fail
+closed with 503. Health endpoints remain unauthenticated by design; restrict
+their exposure with your Ingress/firewall policy. Tokenless UI access requires
+the explicit `UI_UNSAFE_ALLOW_NO_AUTH=true` development opt-in and a loopback
+`LISTEN_ADDR`. `PHOENIX_IDENTITY_SECRET` is a separate, optional credential that
+only affects `/api/v1` and `/mcp`, which likewise fail closed when no credential
+is configured; see [API & MCP](#api--mcp).
 
 If both clusters really share a principal, use shared
 `KAFKA_SASL_USERNAME`/`KAFKA_SASL_PASSWORD` Secret references instead of
@@ -304,8 +316,9 @@ curl -i http://localhost:8080/kafka/health/c/summit/ready
 
 `live` checks the process only. `ready` checks the selected cluster's polling
 status; `clusters` is 503 if any configured cluster's latest poll failed or
-has not succeeded yet. These health endpoints stay open even with `UI_TOKEN`
-configured; dashboard and API requests require authentication when it is set.
+has not succeeded yet. These health endpoints stay open; dashboard and API
+requests require authentication unless loopback development mode is explicitly
+enabled.
 
 Create separate Phoenix HTTP monitors for each cluster rather than relying
 on the legacy unprefixed routes:
@@ -410,7 +423,7 @@ gateway will call. Health endpoints stay open in every mode.
 |---|---|---|---|
 | Gateway identity | `PHOENIX_IDENTITY_SECRET` (≥ 32 bytes) | `X-Phoenix-Identity: <HS256 JWT>` minted by the gateway | whatever the token's `scope` claim grants — `read`, `write`, or both |
 | UI token | `UI_TOKEN` | `Authorization: Bearer <UI_TOKEN>`, or the `kafka_ui_session` cookie | `read` and `write` (this token is the instance's admin credential) |
-| Open | neither variable set | nothing | `read` |
+| Open (loopback development only) | `UI_UNSAFE_ALLOW_NO_AUTH=true` with a loopback `LISTEN_ADDR`; neither credential set | nothing | `read` (writes are refused) |
 
 Resolved per request, in that order:
 
@@ -419,7 +432,10 @@ Resolved per request, in that order:
    scopes. A bad header, or one arriving while no secret is set, is `401`
    with `WWW-Authenticate: Bearer realm="kafka-phoenix-ext"`.
 2. `UI_TOKEN` set → `Authorization: Bearer` or the `kafka_ui_session` cookie.
-3. Neither configured → open `read`, like `/api/topics`.
+3. Neither configured → `503` unless the loopback development opt-in
+   `UI_UNSAFE_ALLOW_NO_AUTH=true` is enabled (config load rejects that opt-in on
+   a non-loopback `LISTEN_ADDR`), which grants open `read` like `/api/topics`;
+   writes stay `401`.
 
 A missing or insufficient scope is `403` `missing scope: <scope>`. Query
 parameters (`?ui_token=…`) are accepted by the UI pages, not by `/api/v1` or
@@ -490,7 +506,8 @@ need two consecutive polls; `cluster` is the configured id, not Kafka's
 own secret store; no credential is stored in this repository.
 
 ```bash
-# Open instance (no identity secret, no UI_TOKEN).
+# Loopback development instance (UI_UNSAFE_ALLOW_NO_AUTH=true;
+# no identity secret, no UI_TOKEN).
 curl -s http://localhost:8080/kafka/api/v1/whoami
 curl -s "http://localhost:8080/kafka/api/v1/c/harbor/topics?sort=hours_to_limit&limit=10"
 
@@ -533,6 +550,10 @@ open gateway proposal
   to `UI_TOKEN`, to a session cookie or to anonymous access.
 - With `PHOENIX_IDENTITY_SECRET` empty that header is refused, so an
   identity-only deployment cannot be reached except through the gateway.
+- With neither `PHOENIX_IDENTITY_SECRET` nor `UI_TOKEN` configured, `/api/v1`,
+  `/mcp` and the UI fail closed with `503`. Tokenless access exists only behind
+  `UI_UNSAFE_ALLOW_NO_AUTH=true`, which config load accepts solely for a
+  loopback `LISTEN_ADDR`.
 - Write operations (the two threshold routes and `kafka_set_threshold` /
   `kafka_delete_threshold`) need scope `write`; a read-only identity token is
   refused with `403`.

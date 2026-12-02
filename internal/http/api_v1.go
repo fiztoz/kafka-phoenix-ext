@@ -23,8 +23,10 @@ import (
 //     UI token is the extension's admin credential and already allows the
 //     dashboard's threshold writes. Query parameters are not accepted here;
 //     API clients have headers.
-//  3. Neither PHOENIX_IDENTITY_SECRET nor UI_TOKEN set: open read, matching
-//     the legacy /api/topics behaviour.
+//  3. Neither PHOENIX_IDENTITY_SECRET nor UI_TOKEN set: fail closed with 503
+//     unless the loopback development opt-in (UnsafeAllowNoAuth) is enabled.
+//     That opt-in grants open read only, matching the legacy /api/topics
+//     behaviour; writes still require a credential.
 //
 // With only PHOENIX_IDENTITY_SECRET set, direct (un-proxied) calls are 401.
 func (s *Server) callerAuth(scope string, next http.HandlerFunc) http.HandlerFunc {
@@ -55,6 +57,10 @@ func (s *Server) callerAuth(scope string, next http.HandlerFunc) http.HandlerFun
 				Scopes:  []string{identity.ScopeRead, identity.ScopeWrite},
 			}
 		case s.deps.Identity == nil:
+			if !s.deps.UnsafeAllowNoAuth {
+				writeJSONErr(w, http.StatusServiceUnavailable, "authentication is not configured")
+				return
+			}
 			who = identity.Principal{Subject: "anonymous", Kind: "anonymous", Scopes: []string{identity.ScopeRead}}
 		default:
 			unauthorized(w)

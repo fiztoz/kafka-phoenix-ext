@@ -1,7 +1,7 @@
 # kafka-phoenix-ext Deployment — separate pod, never a Phoenix sidecar.
 # Adjust namespace, image tag, Kafka cluster env and resource values before
 # applying. Expected secrets:
-#   kafka-phoenix-ext    (keys sasl-password; phoenix-identity-secret optional)
+#   kafka-phoenix-ext    (keys sasl-password, ui-token; phoenix-identity-secret optional)
 #   kafka-phoenix-ext-db (key dsn)
 apiVersion: apps/v1
 kind: Deployment
@@ -61,6 +61,13 @@ spec:
                 secretKeyRef:
                   name: kafka-phoenix-ext-db
                   key: dsn
+            # Dashboard/API bearer token. Without it, UI and legacy API routes
+            # fail closed with 503 (loopback development mode excepted).
+            - name: UI_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kafka-phoenix-ext
+                  key: ui-token
             - name: BASE_PATH
               value: /kafka
             - name: LISTEN_ADDR
@@ -68,7 +75,8 @@ spec:
             # Optional: verifies X-Phoenix-Identity from the Phoenix extension
             # gateway on /api/v1 and /mcp. Same value as the gateway's signing
             # secret for this extension. Leave the key absent (it is optional)
-            # or the variable out to keep the UI_TOKEN / open behaviour.
+            # or the variable out: /api/v1 and /mcp then accept UI_TOKEN
+            # credentials only and fail closed when neither is set.
             - name: PHOENIX_IDENTITY_SECRET
               valueFrom:
                 secretKeyRef:
