@@ -75,10 +75,11 @@ h1.topic { font-family:var(--mono); font-variant-numeric:tabular-nums; overflow-
     {{if .Topic.ThresholdBytes}}<button class="btn" type="submit" formaction="{{path $.BasePath "/thresholds/delete"}}" formmethod="post">Remove</button>{{end}}
   </form>
   <p class="form-note">
-    Phoenix monitors: <span class="mono">/health/thresholds/{{.Topic.Name}}</span> and
-    <span class="mono">/health/growth</span> return 503 only after a limit holds for two
-    consecutive polls. Growth uses a rolling window of recent polls, so one compaction dip
-    does not trip the alert.
+    The aggregate <span class="mono">/health/thresholds</span> and
+    <span class="mono">/health/growth</span> monitors return 503 only after a limit holds
+    for two consecutive polls. Per-topic health status requires UI authentication when a
+    token is configured. Growth uses a rolling window of recent polls, so one compaction
+    dip does not trip the alert.
   </p>
 </section>
 

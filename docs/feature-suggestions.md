@@ -33,8 +33,8 @@ Shipped (no extra ACLs needed):
 - **#7 (lite)** growth now uses an in-memory rolling window (last 8 polls) so
   one compaction dip does not flip alerts; long history still belongs to #10.
 - **#8** failed polls are classified (auth / timeout / network); the dashboard
-  banner shows the required ACLs on auth failures and `/health/ready` never
-  reports "unreachable" for an ACL problem.
+  banner shows the required ACLs on auth failures while public health bodies
+  stay coarse (`poll_failed`) and never expose the backend error.
 - **#9** `/broker/{id}` drill-down (hosted topics, largest led partitions).
 - **#12** `/api/brokers` plus growth/replica/skew fields in the topic JSON.
 

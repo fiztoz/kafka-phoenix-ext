@@ -60,7 +60,7 @@ func (s *Server) refreshThresholds(r *http.Request, cluster string) {
 // Deps wires the server.
 type Deps struct {
 	BasePath string // e.g. "/kafka"; "/" for local dev
-	UIToken  string // empty = UI open (health is always open)
+	UIToken  string // empty = UI open (aggregate health is always open)
 	// Identity verifies X-Phoenix-Identity from the Phoenix extension
 	// gateway; nil means the header is refused (PHOENIX_IDENTITY_SECRET
 	// unset). See callerAuth.
@@ -208,12 +208,13 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 		mux.HandleFunc("POST "+cp+"/api/thresholds", s.securityHeaders(s.uiAuth(scoped(id, s.handleAPISetThreshold))))
 		mux.HandleFunc("DELETE "+cp+"/api/thresholds/{topic}", s.securityHeaders(s.uiAuth(scoped(id, s.handleAPIDeleteThreshold))))
 
-		// Per-cluster Phoenix monitors. Always open: Phoenix HTTP monitors
-		// carry no UI token.
+		// Per-cluster Phoenix monitors. Aggregate monitors stay open and
+		// expose only coarse status. Per-topic status reveals topic membership,
+		// so it follows UI authentication whenever a token is configured.
 		hp := p + "/health/c/" + id
 		mux.HandleFunc("GET "+hp+"/ready", s.securityHeaders(scoped(id, s.handleReady)))
 		mux.HandleFunc("GET "+hp+"/thresholds", s.securityHeaders(scoped(id, s.handleThresholdsAll)))
-		mux.HandleFunc("GET "+hp+"/thresholds/{topic}", s.securityHeaders(scoped(id, s.handleThresholdsTopic)))
+		mux.HandleFunc("GET "+hp+"/thresholds/{topic}", s.securityHeaders(s.uiAuth(scoped(id, s.handleThresholdsTopic))))
 		mux.HandleFunc("GET "+hp+"/replicas", s.securityHeaders(scoped(id, s.handleHealthReplicas)))
 		mux.HandleFunc("GET "+hp+"/growth", s.securityHeaders(scoped(id, s.handleHealthGrowth)))
 		mux.HandleFunc("GET "+hp+"/brokers", s.securityHeaders(scoped(id, s.handleHealthBrokers)))
@@ -235,7 +236,7 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 
 		mux.HandleFunc("GET "+p+"/health/ready", s.securityHeaders(scoped(legacy, s.handleReady)))
 		mux.HandleFunc("GET "+p+"/health/thresholds", s.securityHeaders(scoped(legacy, s.handleThresholdsAll)))
-		mux.HandleFunc("GET "+p+"/health/thresholds/{topic}", s.securityHeaders(scoped(legacy, s.handleThresholdsTopic)))
+		mux.HandleFunc("GET "+p+"/health/thresholds/{topic}", s.securityHeaders(s.uiAuth(scoped(legacy, s.handleThresholdsTopic))))
 		mux.HandleFunc("GET "+p+"/health/replicas", s.securityHeaders(scoped(legacy, s.handleHealthReplicas)))
 		mux.HandleFunc("GET "+p+"/health/growth", s.securityHeaders(scoped(legacy, s.handleHealthGrowth)))
 		mux.HandleFunc("GET "+p+"/health/brokers", s.securityHeaders(scoped(legacy, s.handleHealthBrokers)))
@@ -256,9 +257,10 @@ func (s *Server) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// uiAuth guards dashboard/API/form routes when UI_TOKEN is configured.
-// Health endpoints are deliberately NOT behind this guard: Phoenix HTTP
-// monitors hit them without a Bearer token.
+// uiAuth guards dashboard/API/form routes and identifying per-topic health
+// routes when UI_TOKEN is configured. Aggregate health endpoints deliberately
+// stay open so Phoenix HTTP monitors can use their coarse status without a
+// Bearer token.
 //
 // Credential hand-off: a valid Authorization: Bearer or ui_token parameter
 // (the form Phoenix's gated /frame redirect uses) is exchanged for a session
@@ -333,9 +335,17 @@ func bearerToken(r *http.Request) string {
 
 // --- health ---
 
+// Public health bodies are a deliberately small, stable vocabulary. Detailed
+// errors and topology remain available through the UI and JSON APIs.
+const (
+	healthOK         = "ok"
+	healthPollFailed = "poll_failed"
+	healthAlerting   = "alerting"
+)
+
 func (s *Server) handleLive(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_, _ = w.Write([]byte("ok"))
+	_, _ = w.Write([]byte(healthOK))
 }
 
 // handleHealthClusters is the aggregate readiness monitor: 503 while any
@@ -344,35 +354,15 @@ func (s *Server) handleLive(w http.ResponseWriter, _ *http.Request) {
 // cluster cannot be confused with another.
 func (s *Server) handleHealthClusters(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	var failed []string
 	for _, id := range s.deps.Clusters.Clusters() {
 		health, ok := s.deps.Clusters.Health(id)
-		if !ok {
-			failed = append(failed, id+" (unknown)")
-			continue
-		}
-		if !health.PollOK {
-			failed = append(failed, id+" ("+readyMessage(health)+")")
+		if !ok || !health.PollOK {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(healthPollFailed))
+			return
 		}
 	}
-	if len(failed) == 0 {
-		_, _ = w.Write([]byte("ok"))
-		return
-	}
-	w.WriteHeader(http.StatusServiceUnavailable)
-	_, _ = fmt.Fprintf(w, "cluster poll failing: %s", strings.Join(failed, "; "))
-}
-
-// readyMessage explains why one cluster is not ready. An ACL problem must
-// never be reported as "unreachable": the on-call response differs.
-func readyMessage(health poller.HealthSnapshot) string {
-	if health.LastError == "" {
-		return "no successful poll yet"
-	}
-	if classifyErr(health.LastError) == errAuth {
-		return "authenticated but missing ACLs: " + health.LastError
-	}
-	return health.LastError
+	_, _ = w.Write([]byte(healthOK))
 }
 
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request, cluster string) {
@@ -383,11 +373,11 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request, cluster str
 		return
 	}
 	if health.PollOK {
-		_, _ = w.Write([]byte("ok"))
+		_, _ = w.Write([]byte(healthOK))
 		return
 	}
 	w.WriteHeader(http.StatusServiceUnavailable)
-	_, _ = w.Write([]byte(readyMessage(health)))
+	_, _ = w.Write([]byte(healthPollFailed))
 }
 
 // handleHealthReplicas is 503 while any topic stays under-replicated or
@@ -402,16 +392,15 @@ func (s *Server) handleHealthReplicas(w http.ResponseWriter, r *http.Request, cl
 	}
 	if health.ReplicaConfirmed {
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = fmt.Fprintf(w, "topic %s has under-replicated or offline partitions for %d consecutive polls",
-			health.ReplicaTopic, health.ReplicaStreak)
+		_, _ = w.Write([]byte(healthAlerting))
 		return
 	}
 	if health.ReplicaUnavailable {
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte("replica metadata unavailable"))
+		_, _ = w.Write([]byte(healthPollFailed))
 		return
 	}
-	_, _ = w.Write([]byte("ok"))
+	_, _ = w.Write([]byte(healthOK))
 }
 
 // handleHealthGrowth is 503 while any topic's rolling growth rate stays at
@@ -425,11 +414,10 @@ func (s *Server) handleHealthGrowth(w http.ResponseWriter, r *http.Request, clus
 	}
 	if health.GrowthConfirmed {
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = fmt.Fprintf(w, "topic %s growing %s/hr over growth limit %s/hr for %d consecutive polls",
-			health.GrowthTopic, Growth(health.GrowthPerHour), HumanBytes(health.GrowthThreshold), health.GrowthStreak)
+		_, _ = w.Write([]byte(healthAlerting))
 		return
 	}
-	_, _ = w.Write([]byte("ok"))
+	_, _ = w.Write([]byte(healthOK))
 }
 
 // handleHealthBrokers is 503 while the hottest broker stays over the skew
@@ -444,11 +432,10 @@ func (s *Server) handleHealthBrokers(w http.ResponseWriter, r *http.Request, clu
 	}
 	if health.SkewConfirmed {
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = fmt.Fprintf(w, "broker %d holds %.1f%% of cluster storage for %d consecutive polls",
-			health.SkewBrokerID, health.SkewSharePct, health.SkewStreak)
+		_, _ = w.Write([]byte(healthAlerting))
 		return
 	}
-	_, _ = w.Write([]byte("ok"))
+	_, _ = w.Write([]byte(healthOK))
 }
 
 func (s *Server) handleThresholdsAll(w http.ResponseWriter, r *http.Request, cluster string) {
@@ -460,10 +447,10 @@ func (s *Server) handleThresholdsAll(w http.ResponseWriter, r *http.Request, clu
 	}
 	if health.ThresholdConfirmed {
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = fmt.Fprintf(w, "topic %s over threshold (%d consecutive samples)", health.ThresholdTopic, health.ThresholdStreak)
+		_, _ = w.Write([]byte(healthAlerting))
 		return
 	}
-	_, _ = w.Write([]byte("ok"))
+	_, _ = w.Write([]byte(healthOK))
 }
 
 func (s *Server) handleThresholdsTopic(w http.ResponseWriter, r *http.Request, cluster string) {
@@ -479,15 +466,15 @@ func (s *Server) handleThresholdsTopic(w http.ResponseWriter, r *http.Request, c
 		return
 	}
 	if !health.ThresholdSet {
-		_, _ = w.Write([]byte("ok")) // no threshold set for this topic
+		_, _ = w.Write([]byte(healthOK)) // no threshold set for this topic
 		return
 	}
 	if health.ConfirmedOver {
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = fmt.Fprintf(w, "topic %s over threshold", name)
+		_, _ = w.Write([]byte(healthAlerting))
 		return
 	}
-	_, _ = w.Write([]byte("ok"))
+	_, _ = w.Write([]byte(healthOK))
 }
 
 // --- icon ---

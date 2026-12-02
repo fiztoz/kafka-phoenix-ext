@@ -52,7 +52,7 @@ make run
 # wallboard: http://localhost:8080/wallboard
 ```
 
-Health probes (always open, no UI token):
+Aggregate health probes (always open, no UI token):
 
 ```bash
 curl -s localhost:8080/health/live
@@ -62,6 +62,12 @@ curl -s localhost:8080/health/replicas     # 503 on confirmed under-rep/offline
 curl -s localhost:8080/health/growth       # 503 on confirmed growth over limit
 curl -s localhost:8080/health/brokers      # 503 on confirmed broker skew
 ```
+
+Aggregate probe bodies are a small, stable vocabulary — `ok`, `poll_failed`,
+`alerting` — and never name topics, brokers, or backend errors; those details
+stay in the authenticated dashboard and JSON APIs. The per-topic size monitor
+`/health/thresholds/{topic}` follows UI authentication whenever `UI_TOKEN` is
+set, because its status reveals topic membership.
 
 With more than one cluster the same five monitors are also served per cluster,
 which is what a Phoenix monitor should usually point at:
@@ -114,7 +120,7 @@ service principal only need their own broker list.
 | `DATABASE_ENGINE` | no | inferred | `mariadb` \| `sqlite` |
 | `BASE_PATH` | no | `/kafka` | must equal the chart `path` value |
 | `LISTEN_ADDR` | no | `:8080` | non-root ports only in the container |
-| `UI_TOKEN` | no | — | optional bearer auth for dashboard/APIs (health stays open) |
+| `UI_TOKEN` | no | — | optional bearer auth for dashboard/APIs and per-topic health (aggregate health stays open) |
 | `PHOENIX_IDENTITY_SECRET` | no | empty | HS256 secret (≥ 32 bytes) shared with the Phoenix extension gateway; verifies `X-Phoenix-Identity` on `/api/v1` and `/mcp`. Empty refuses that header. See [API & MCP](#api--mcp) |
 | `PHOENIX_EXTENSION_ID` | no | `kafka-phoenix-ext` | the `aud` the gateway must sign for: this extension's id in Phoenix's catalog |
 | `LOG_LEVEL` | no | `info` | slog level |
@@ -268,8 +274,11 @@ it cannot coexist with `KAFKA_CLUSTERS`. Keep pod liveness/readiness probes on
 Kafka outage does not remove the cached dashboard from the Service.
 For production access, set `UI_TOKEN` through a Secret reference and use the
 same token in the Phoenix extension integration. Without it, dashboards,
-APIs, and threshold mutations are open. Health endpoints remain unauthenticated
-by design; restrict their exposure with your Ingress/firewall policy.
+APIs, and threshold mutations are open. Aggregate health endpoints remain
+unauthenticated by design and answer only with coarse status (`ok`,
+`poll_failed`, `alerting`); the per-topic size monitor
+`/health/thresholds/{topic}` requires authentication when `UI_TOKEN` is set.
+Restrict exposure with your Ingress/firewall policy.
 `PHOENIX_IDENTITY_SECRET` is a separate, optional credential that only affects
 `/api/v1` and `/mcp`; see [API & MCP](#api--mcp).
 
@@ -304,8 +313,9 @@ curl -i http://localhost:8080/kafka/health/c/summit/ready
 
 `live` checks the process only. `ready` checks the selected cluster's polling
 status; `clusters` is 503 if any configured cluster's latest poll failed or
-has not succeeded yet. These health endpoints stay open even with `UI_TOKEN`
-configured; dashboard and API requests require authentication when it is set.
+has not succeeded yet. These aggregate health endpoints stay open even with
+`UI_TOKEN` configured and return only coarse status; dashboard, API and
+per-topic health requests require authentication when it is set.
 
 Create separate Phoenix HTTP monitors for each cluster rather than relying
 on the legacy unprefixed routes:
@@ -402,7 +412,7 @@ A versioned API plus MCP tools, mostly read-only, all served from the poller
 snapshot and its store: no caller request reaches Kafka. The legacy
 `/api/topics`, `/api/topics/{topic}` and `/api/brokers` JSON routes are
 unchanged; `/api/v1` and `/mcp` are the stable surface the Phoenix extension
-gateway will call. Health endpoints stay open in every mode.
+gateway will call. Aggregate health endpoints stay open in every mode.
 
 ### Who may call
 
@@ -536,8 +546,10 @@ open gateway proposal
 - Write operations (the two threshold routes and `kafka_set_threshold` /
   `kafka_delete_threshold`) need scope `write`; a read-only identity token is
   refused with `403`.
-- Health endpoints are unaffected by any of this and stay open; restrict
-  their exposure with Ingress/firewall policy where you need to.
+- Aggregate health endpoints are unaffected by any of this and stay open,
+  answering only with coarse status; the per-topic size monitor follows
+  `UI_TOKEN`. Restrict their exposure with Ingress/firewall policy where you
+  need to.
 - No secret value is logged, returned to a client, rendered into a page or
   embedded in this repository.
 
