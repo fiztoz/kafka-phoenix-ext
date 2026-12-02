@@ -203,10 +203,25 @@ func TestUIAuthTokenHandOff(t *testing.T) {
 		t.Fatalf("no cred: %d", w.Code)
 	}
 
-	// Phoenix /frame hands off ?ui_token= → 200 + session cookie.
-	w = do(t, srv.Handler(), http.MethodGet, "/kafka/?ui_token=s3cret", nil, nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("hand-off: %d", w.Code)
+	// Reusable credentials in a URL are rejected, including percent-encoded
+	// parameter names that decode to ui_token.
+	for _, target := range []string{
+		"/kafka/?ui_token=s3cret",
+		"/kafka/?%75i_token=s3cret",
+	} {
+		w = do(t, srv.Handler(), http.MethodGet, target, nil, nil)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("query credential %q: %d", target, w.Code)
+		}
+	}
+
+	// Phoenix hands off the credential in a POST body and receives a clean
+	// redirect plus a distinct session cookie.
+	w = do(t, srv.Handler(), http.MethodPost, "/kafka/session",
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+		strings.NewReader("ui_token=s3cret"))
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/kafka/" {
+		t.Fatalf("hand-off: %d location=%q", w.Code, w.Header().Get("Location"))
 	}
 	var cookie *http.Cookie
 	for _, c := range w.Result().Cookies() {
@@ -214,7 +229,8 @@ func TestUIAuthTokenHandOff(t *testing.T) {
 			cookie = c
 		}
 	}
-	if cookie == nil || !cookie.HttpOnly || cookie.Path != "/kafka" {
+	if cookie == nil || !cookie.HttpOnly || cookie.Path != "/kafka" ||
+		cookie.Value == "s3cret" || cookie.MaxAge != 12*60*60 {
 		t.Fatalf("session cookie missing or misconfigured: %+v", cookie)
 	}
 
@@ -227,8 +243,27 @@ func TestUIAuthTokenHandOff(t *testing.T) {
 		t.Fatalf("cookie nav: %d", w.Code)
 	}
 
-	// Wrong token → 401.
-	w = do(t, srv.Handler(), http.MethodGet, "/kafka/?ui_token=wrong", nil, nil)
+	// A valid session cannot bypass URL-credential rejection.
+	req = httptest.NewRequest(http.MethodGet, "/kafka/?ui_token=s3cret", nil)
+	req.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("cookie plus query credential: %d", w.Code)
+	}
+
+	// Query values are not accepted by the POST endpoint either.
+	w = do(t, srv.Handler(), http.MethodPost, "/kafka/session?ui_token=s3cret",
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+		strings.NewReader("ui_token=s3cret"))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("query hand-off: %d", w.Code)
+	}
+
+	// Wrong body token → 401.
+	w = do(t, srv.Handler(), http.MethodPost, "/kafka/session",
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+		strings.NewReader("ui_token=wrong"))
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong token: %d", w.Code)
 	}
@@ -238,6 +273,18 @@ func TestUIAuthTokenHandOff(t *testing.T) {
 		map[string]string{"Authorization": "Bearer s3cret"}, nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("bearer API: %d", w.Code)
+	}
+
+	// Server-side expiry rejects a cookie even if a client keeps sending it.
+	srv.sessionsMu.Lock()
+	srv.sessions[cookie.Value] = time.Now().Add(-time.Second)
+	srv.sessionsMu.Unlock()
+	req = httptest.NewRequest(http.MethodGet, "/kafka/", nil)
+	req.AddCookie(cookie)
+	w = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expired session: %d", w.Code)
 	}
 }
 
