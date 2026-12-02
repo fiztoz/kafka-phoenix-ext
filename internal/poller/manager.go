@@ -56,6 +56,26 @@ func (m *Manager) Snapshot(cluster string) (Snapshot, bool) {
 	return p.Snapshot(), true
 }
 
+// Health returns one cluster's compact, fixed-size health state. It avoids
+// the topology copy required by Snapshot.
+func (m *Manager) Health(cluster string) (HealthSnapshot, bool) {
+	p, ok := m.byID[cluster]
+	if !ok {
+		return HealthSnapshot{}, false
+	}
+	return p.Health(), true
+}
+
+// TopicHealth returns one topic's compact threshold state. The bool is false
+// when either the cluster or topic is unknown.
+func (m *Manager) TopicHealth(cluster, topic string) (TopicHealth, bool) {
+	p, ok := m.byID[cluster]
+	if !ok {
+		return TopicHealth{}, false
+	}
+	return p.TopicHealth(topic)
+}
+
 // Snapshots returns every cluster's observation in declaration order.
 func (m *Manager) Snapshots() []Snapshot {
 	out := make([]Snapshot, 0, len(m.order))

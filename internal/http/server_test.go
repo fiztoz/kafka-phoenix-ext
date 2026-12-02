@@ -17,9 +17,10 @@ import (
 )
 
 type fakeSnapshots struct {
-	mu    sync.RWMutex
-	snap  poller.Snapshot
-	stale time.Duration
+	mu            sync.RWMutex
+	snap          poller.Snapshot
+	stale         time.Duration
+	snapshotReads int
 }
 
 func (f *fakeSnapshots) set(s poller.Snapshot) {
@@ -29,9 +30,28 @@ func (f *fakeSnapshots) set(s poller.Snapshot) {
 }
 
 func (f *fakeSnapshots) Snapshot(string) (poller.Snapshot, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snapshotReads++
+	return f.snap, true
+}
+
+func (f *fakeSnapshots) Health(string) (poller.HealthSnapshot, bool) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	return f.snap, true
+	return poller.SummarizeHealth(f.snap), true
+}
+
+func (f *fakeSnapshots) TopicHealth(_ string, topic string) (poller.TopicHealth, bool) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return compactTopicHealth(f.snap, topic)
+}
+
+func (f *fakeSnapshots) snapshotReadCount() int {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.snapshotReads
 }
 
 func (f *fakeSnapshots) Clusters() []string { return []string{"default"} }
@@ -133,6 +153,18 @@ func sampleSnapshot() poller.Snapshot {
 	}
 }
 
+func compactTopicHealth(s poller.Snapshot, name string) (poller.TopicHealth, bool) {
+	for _, topic := range s.Topics {
+		if topic.Name == name {
+			return poller.TopicHealth{
+				ThresholdSet:  topic.ThresholdBytes != nil,
+				ConfirmedOver: topic.ConfirmedOver,
+			}, true
+		}
+	}
+	return poller.TopicHealth{}, false
+}
+
 func do(t *testing.T, h http.Handler, method, path string, header map[string]string, body io.Reader) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, path, body)
@@ -167,6 +199,27 @@ func TestHealthOpenWithoutToken(t *testing.T) {
 	w = do(t, srv2.Handler(), http.MethodGet, "/kafka/health/ready", nil, nil)
 	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "cluster unreachable") {
 		t.Fatalf("ready failing: %d %q", w.Code, w.Body.String())
+	}
+}
+
+func TestHealthHandlersDoNotReadDetailedSnapshots(t *testing.T) {
+	srv, snapshots, _ := newTestServer(t, sampleSnapshot(), "")
+	for _, path := range []string{
+		"/kafka/health/clusters",
+		"/kafka/health/ready",
+		"/kafka/health/thresholds",
+		"/kafka/health/thresholds/orders",
+		"/kafka/health/replicas",
+		"/kafka/health/growth",
+		"/kafka/health/brokers",
+	} {
+		w := do(t, srv.Handler(), http.MethodGet, path, nil, nil)
+		if w.Code == http.StatusNotFound {
+			t.Fatalf("health route %s was not registered", path)
+		}
+	}
+	if got := snapshots.snapshotReadCount(); got != 0 {
+		t.Fatalf("health handlers read %d detailed snapshots", got)
 	}
 }
 
