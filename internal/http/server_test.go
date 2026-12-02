@@ -105,16 +105,23 @@ func newTestServer(t *testing.T, snap poller.Snapshot, uiToken string) (*Server,
 }
 
 func newTestServerAt(t *testing.T, snap poller.Snapshot, uiToken, base string) (*Server, *fakeSnapshots, *fakeStore) {
+	// Existing handler tests that omit a token explicitly exercise the local
+	// development mode. Security-boundary tests call the policy helper directly.
+	return newTestServerAtWithAuthPolicy(t, snap, uiToken, base, uiToken == "")
+}
+
+func newTestServerAtWithAuthPolicy(t *testing.T, snap poller.Snapshot, uiToken, base string, unsafeAllowNoAuth bool) (*Server, *fakeSnapshots, *fakeStore) {
 	t.Helper()
 	fs := &fakeSnapshots{snap: snap, stale: 30 * time.Minute}
 	fs.set(snap)
 	st := newFakeStore()
 	srv, err := New(Deps{
-		BasePath: base,
-		UIToken:  uiToken,
-		Clusters: fs,
-		Store:    st,
-		Log:      slog.New(slog.DiscardHandler),
+		BasePath:          base,
+		UIToken:           uiToken,
+		UnsafeAllowNoAuth: unsafeAllowNoAuth,
+		Clusters:          fs,
+		Store:             st,
+		Log:               slog.New(slog.DiscardHandler),
 	})
 	if err != nil {
 		t.Fatalf("new server: %v", err)
@@ -233,6 +240,57 @@ func TestHealthHandlersDoNotReadDetailedSnapshots(t *testing.T) {
 	}
 }
 
+func TestUIAuthFailsClosedWithoutToken(t *testing.T) {
+	srv, _, st := newTestServerAtWithAuthPolicy(t, sampleSnapshot(), "", "/kafka", false)
+
+	w := do(t, srv.Handler(), http.MethodPost, "/kafka/api/thresholds",
+		nil, strings.NewReader(`{"topic":"events","threshold_bytes":1024}`))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("tokenless set: %d %s", w.Code, w.Body.String())
+	}
+	if len(st.thresholds) != 0 {
+		t.Fatal("tokenless set reached the threshold store")
+	}
+
+	if err := st.SetThreshold(context.Background(), "events", 2048, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	w = do(t, srv.Handler(), http.MethodDelete, "/kafka/api/thresholds/events", nil, nil)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("tokenless delete: %d %s", w.Code, w.Body.String())
+	}
+	if _, ok := st.thresholds["events"]; !ok {
+		t.Fatal("tokenless delete reached the threshold store")
+	}
+
+	w = do(t, srv.Handler(), http.MethodGet, "/kafka/api/topics", nil, nil)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("tokenless topology read: %d %s", w.Code, w.Body.String())
+	}
+	for _, prefix := range []string{"", "/kafka"} {
+		w = do(t, srv.Handler(), http.MethodGet, prefix+"/health/live", nil, nil)
+		if w.Code != http.StatusOK || w.Body.String() != healthOK {
+			t.Fatalf("open liveness probe at %q: %d %q", prefix, w.Code, w.Body.String())
+		}
+		for _, scope := range []string{"", "/c/default"} {
+			for _, probe := range []struct {
+				path string
+				want int
+				body string
+			}{
+				{"/thresholds", http.StatusServiceUnavailable, healthAlerting},
+				{"/thresholds/events", http.StatusServiceUnavailable, "UI authentication is not configured\n"},
+			} {
+				path := prefix + "/health" + scope + probe.path
+				w = do(t, srv.Handler(), http.MethodGet, path, nil, nil)
+				if w.Code != probe.want || w.Body.String() != probe.body {
+					t.Fatalf("%s: got %d %q, want %d %q", path, w.Code, w.Body.String(), probe.want, probe.body)
+				}
+			}
+		}
+	}
+}
+
 func TestThresholdsHealth(t *testing.T) {
 	srv, _, _ := newTestServer(t, sampleSnapshot(), "")
 
@@ -288,7 +346,7 @@ func TestPerTopicHealthUsesUIAuth(t *testing.T) {
 }
 
 func TestUIAuthTokenHandOff(t *testing.T) {
-	srv, _, _ := newTestServer(t, sampleSnapshot(), "s3cret")
+	srv, _, st := newTestServer(t, sampleSnapshot(), "s3cret")
 
 	// No credential → 401 on the dashboard.
 	w := do(t, srv.Handler(), http.MethodGet, "/kafka/", nil, nil)
@@ -350,6 +408,17 @@ func TestUIAuthTokenHandOff(t *testing.T) {
 		map[string]string{"Authorization": "Bearer s3cret"}, nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("bearer API: %d", w.Code)
+	}
+
+	// A valid bearer token still reaches state-changing API handlers.
+	w = do(t, srv.Handler(), http.MethodPost, "/kafka/api/thresholds",
+		map[string]string{"Authorization": "Bearer s3cret"},
+		strings.NewReader(`{"topic":"events","threshold_bytes":1024}`))
+	if w.Code != http.StatusOK {
+		t.Fatalf("bearer threshold set: %d %s", w.Code, w.Body.String())
+	}
+	if _, ok := st.thresholds["events"]; !ok {
+		t.Fatal("authenticated threshold was not stored")
 	}
 
 	// The session credential is not accepted as the reusable bearer token.

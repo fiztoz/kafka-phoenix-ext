@@ -147,11 +147,15 @@ func v1Clusters() (map[string]poller.Snapshot, []string) {
 
 // v1Config describes one server's access mode. The three legal modes are
 // "identity only" (secret), "UI token only" (uiToken) and "open" (neither);
-// both set is the migration state the gateway runs in.
+// both set is the migration state the gateway runs in. The open mode is the
+// loopback development opt-in and needs unsafeAllowNoAuth; without it a
+// credentialless server fails closed with 503.
 type v1Config struct {
 	uiToken string
 	secret  string      // "" = Deps.Identity stays nil (header refused)
 	store   store.Store // nil = the multi-cluster fake
+	// unsafeAllowNoAuth models UI_UNSAFE_ALLOW_NO_AUTH: tokenless open read.
+	unsafeAllowNoAuth bool
 }
 
 func newV1With(t *testing.T, cfg v1Config, snaps map[string]poller.Snapshot, order []string) (*Server, *multiSource, *multiStore) {
@@ -163,11 +167,12 @@ func newV1With(t *testing.T, cfg v1Config, snaps map[string]poller.Snapshot, ord
 		dep = cfg.store
 	}
 	deps := Deps{
-		BasePath: "/kafka",
-		UIToken:  cfg.uiToken,
-		Clusters: src,
-		Store:    dep,
-		Log:      slog.New(slog.DiscardHandler),
+		BasePath:          "/kafka",
+		UIToken:           cfg.uiToken,
+		UnsafeAllowNoAuth: cfg.unsafeAllowNoAuth,
+		Clusters:          src,
+		Store:             dep,
+		Log:               slog.New(slog.DiscardHandler),
 	}
 	if cfg.secret != "" {
 		v, err := identity.NewVerifier(cfg.secret, v1Audience)
@@ -183,11 +188,15 @@ func newV1With(t *testing.T, cfg v1Config, snaps map[string]poller.Snapshot, ord
 	return srv, src, st
 }
 
-// newV1 builds a server over the standard two-cluster fixture.
+// newV1 builds a server over the standard two-cluster fixture. A fixture with
+// neither credential models the loopback development opt-in (mirroring
+// newTestServerAt in server_test.go); fail-closed behaviour is asserted via
+// newV1With with unsafeAllowNoAuth left false.
 func newV1(t *testing.T, uiToken, secret string) (*Server, *multiSource, *multiStore) {
 	t.Helper()
 	snaps, order := v1Clusters()
-	return newV1With(t, v1Config{uiToken: uiToken, secret: secret}, snaps, order)
+	return newV1With(t, v1Config{uiToken: uiToken, secret: secret,
+		unsafeAllowNoAuth: uiToken == "" && secret == ""}, snaps, order)
 }
 
 // --- helpers ---
@@ -296,7 +305,8 @@ func TestV1WhoAmI(t *testing.T) {
 		t.Fatalf("whoami ui token scopes = %#v, want read+write", got.Scopes)
 	}
 
-	// Open instance: anonymous, read only, still a non-nil scope list.
+	// Loopback development opt-in: anonymous, read only, still a non-nil
+	// scope list.
 	open, _, _ := newV1(t, "", "")
 	w = do(t, open.Handler(), http.MethodGet, "/kafka/api/v1/whoami", nil, nil)
 	expectStatus(t, w, http.StatusOK, "whoami anonymous")
@@ -462,9 +472,8 @@ func TestV1SessionCookieFromHandOff(t *testing.T) {
 		uiCookieName, cookie.Value), http.StatusOK, "hand-off cookie on /api/v1")
 }
 
-// TestV1AnonymousOpenRead: with neither PHOENIX_IDENTITY_SECRET nor UI_TOKEN
-// set, reads stay open (matching the legacy /api/* behaviour) but writes do
-// not.
+// TestV1AnonymousOpenRead: with no credentials configured, the loopback
+// development opt-in allows reads but /api/v1 writes still require auth.
 func TestV1AnonymousOpenRead(t *testing.T) {
 	srv, _, _ := newV1(t, "", "")
 	h := srv.Handler()
@@ -484,6 +493,35 @@ func TestV1AnonymousOpenRead(t *testing.T) {
 	if body := decodeV1[errorBody](t, w, "anonymous write"); body.Error != "missing scope: write" {
 		t.Fatalf("anonymous write error = %q", body.Error)
 	}
+}
+
+// TestV1FailsClosedWithoutCredentials: without any credential and without the
+// development opt-in, /api/v1 and /mcp refuse to serve anonymous telemetry:
+// 503 "authentication is not configured", while health stays open.
+func TestV1FailsClosedWithoutCredentials(t *testing.T) {
+	snaps, order := v1Clusters()
+	srv, _, st := newV1With(t, v1Config{}, snaps, order)
+	h := srv.Handler()
+
+	expectStatus(t, do(t, h, http.MethodGet, "/kafka/api/v1/clusters", nil, nil),
+		http.StatusServiceUnavailable, "clusters without credentials")
+	expectStatus(t, do(t, h, http.MethodGet, "/kafka/api/v1/c/east/topics", nil, nil),
+		http.StatusServiceUnavailable, "topics without credentials")
+	w := do(t, h, http.MethodPost, "/kafka/api/v1/c/east/thresholds", nil,
+		strings.NewReader(`{"topic":"orders","threshold_bytes":1024}`))
+	expectStatus(t, w, http.StatusServiceUnavailable, "write without credentials")
+	if len(st.clusterRows("east")) != 0 {
+		t.Fatal("fail-closed write still reached the store")
+	}
+
+	// MCP is behind the same caller policy.
+	expectStatus(t, do(t, h, http.MethodPost, "/kafka/mcp", nil,
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)),
+		http.StatusServiceUnavailable, "mcp without credentials")
+
+	// Health is open in every mode.
+	expectStatus(t, do(t, h, http.MethodGet, "/kafka/health/live", nil, nil),
+		http.StatusOK, "health without credentials")
 }
 
 // TestV1WriteScopeGate: writes need the write scope, granted by an identity

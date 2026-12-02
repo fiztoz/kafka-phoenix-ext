@@ -6,12 +6,18 @@ values below say so. `envFromSecret` is not used here: that injects every
 key as an environment variable, and the SASL secret key is `sasl-password`,
 not `KAFKA_SASL_PASSWORD`.
 
+Before applying these values, build and publish an image from a revision that
+includes the fail-closed authentication policy, then replace the image
+placeholder with its pullable reference. The old `v0.3.0` example
+(`ghcr.io/fiztoz/kafka-phoenix-ext:0.3.0`) does not contain this policy.
+No new release tag is specified here.
+
 ```yaml
 extensions:
   - id: kafka-usage          # DNS-1123 label; rendered as <release>-ext-kafka-usage
     title: Kafka             # sidebar label
     path: /kafka
-    image: ghcr.io/fiztoz/kafka-phoenix-ext:0.3.0
+    image: "<replace-with-published-image-reference>"
     port: 8080               # override! chart default 80; non-root image binds 8080
     readinessPath: /health/live
     database:
@@ -31,6 +37,11 @@ extensions:
           secretKeyRef:
             name: kafka-phoenix-ext
             key: sasl-password
+      - name: UI_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: kafka-phoenix-ext
+            key: ui-token
       - name: KAFKA_TLS_ENABLED
         value: "true"
       - name: KAFKA_TLS_CA
@@ -42,8 +53,9 @@ extensions:
 
 Create those Secrets before install. `kafka-phoenix-ext-db` key `dsn` is a
 MariaDB DSN whose database is `kafka_usage` (see `deploy/grants.sql`).
-`kafka-phoenix-ext` key `sasl-password` is the SASL password. Do not put
-either value in `values.yaml`.
+`kafka-phoenix-ext` keys `sasl-password` and `ui-token` are the SASL password
+and dashboard/API bearer token. Configure Phoenix to hand off the same UI
+token, and do not put any of these secret values in `values.yaml`.
 
 ## Ops notes
 
