@@ -9,14 +9,19 @@ package http
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html/template"
 	"log/slog"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -64,9 +69,10 @@ type Deps struct {
 
 // Server is the kafka-phoenix-ext HTTP server.
 type Server struct {
-	deps Deps
-	tmpl *template.Template
-	icon []byte
+	deps         Deps
+	tmpl         *template.Template
+	icon         []byte
+	uiSessionKey [uiSessionKeyBytes]byte
 }
 
 // New parses templates and builds the server.
@@ -101,7 +107,13 @@ func New(deps Deps) (*Server, error) {
 			deps.LegacyCluster = ids[0]
 		}
 	}
-	return &Server{deps: deps, tmpl: tmpl, icon: icon}, nil
+	s := &Server{deps: deps, tmpl: tmpl, icon: icon}
+	if deps.UIToken != "" {
+		if _, err := rand.Read(s.uiSessionKey[:]); err != nil {
+			return nil, fmt.Errorf("http: generate UI session key: %w", err)
+		}
+	}
+	return s, nil
 }
 
 // clusterHandler is a handler bound to one configured cluster id.
@@ -197,6 +209,7 @@ func (s *Server) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Cache-Control", "no-store")
+		h.Set("Strict-Transport-Security", "max-age=31536000")
 		next(w, r)
 	}
 }
@@ -218,9 +231,10 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 			next(w, r)
 			return
 		}
-		// Session cookie from an earlier hand-off.
+		// Session cookie from an earlier hand-off. It is independently signed
+		// instead of containing the reusable UI token.
 		if c, err := r.Cookie(uiCookieName); err == nil &&
-			subtle.ConstantTimeCompare([]byte(c.Value), []byte(want)) == 1 {
+			validUISessionToken(s.uiSessionKey[:], c.Value, time.Now()) {
 			next(w, r)
 			return
 		}
@@ -239,23 +253,84 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		// Valid credential: swap it for the session cookie so follow-up
+		// Valid credential: swap it for an expiring session so follow-up
 		// navigations inside the extension stay authenticated without the
-		// token reappearing in URLs.
+		// reusable token reappearing in URLs or cookies.
+		expires := time.Now().Add(uiSessionLifetime)
+		sessionToken, err := newUISessionToken(s.uiSessionKey[:], expires)
+		if err != nil {
+			if s.deps.Log != nil {
+				s.deps.Log.Error("generate UI session failed", "err", err)
+			}
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
 		http.SetCookie(w, &http.Cookie{
 			Name:     uiCookieName,
-			Value:    want,
+			Value:    sessionToken,
 			Path:     uiCookiePath(s.deps.BasePath),
 			HttpOnly: true,
+			Secure:   true,
 			SameSite: http.SameSiteLaxMode,
-			MaxAge:   12 * 60 * 60,
+			Expires:  expires,
+			MaxAge:   int(uiSessionLifetime / time.Second),
 		})
 		next(w, r)
 	}
 }
 
 // uiCookieName is the session cookie set after a successful UI_TOKEN hand-off.
-const uiCookieName = "kafka_ui_session"
+const (
+	uiCookieName        = "kafka_ui_session"
+	uiSessionVersion    = "v1"
+	uiSessionLifetime   = 12 * time.Hour
+	uiSessionKeyBytes   = 32
+	uiSessionNonceBytes = 16
+)
+
+var uiSessionEncoding = base64.RawURLEncoding.Strict()
+
+// newUISessionToken creates a random, signed session that carries only its
+// version, expiry and nonce. The reusable UI token is never copied into it.
+func newUISessionToken(key []byte, expires time.Time) (string, error) {
+	nonce := make([]byte, uiSessionNonceBytes)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("generate nonce: %w", err)
+	}
+	payload := strings.Join([]string{
+		uiSessionVersion,
+		strconv.FormatInt(expires.Unix(), 10),
+		uiSessionEncoding.EncodeToString(nonce),
+	}, ".")
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(payload))
+	return payload + "." + uiSessionEncoding.EncodeToString(mac.Sum(nil)), nil
+}
+
+// validUISessionToken accepts only canonical, unexpired sessions signed by
+// this server process. Restarting or rotating the UI token invalidates them.
+func validUISessionToken(key []byte, token string, now time.Time) bool {
+	parts := strings.Split(token, ".")
+	if len(parts) != 4 || parts[0] != uiSessionVersion {
+		return false
+	}
+	expires, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || expires <= now.Unix() {
+		return false
+	}
+	nonce, err := uiSessionEncoding.DecodeString(parts[2])
+	if err != nil || len(nonce) != uiSessionNonceBytes {
+		return false
+	}
+	signature, err := uiSessionEncoding.DecodeString(parts[3])
+	if err != nil || len(signature) != sha256.Size {
+		return false
+	}
+	payload := strings.Join(parts[:3], ".")
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(payload))
+	return hmac.Equal(signature, mac.Sum(nil))
+}
 
 // uiCookiePath scopes the session cookie to the extension's Ingress prefix so
 // it is never sent to Phoenix or sibling extensions on the same host.

@@ -214,8 +214,16 @@ func TestUIAuthTokenHandOff(t *testing.T) {
 			cookie = c
 		}
 	}
-	if cookie == nil || !cookie.HttpOnly || cookie.Path != "/kafka" {
+	if cookie == nil || !cookie.HttpOnly || !cookie.Secure ||
+		cookie.SameSite != http.SameSiteLaxMode || cookie.Path != "/kafka" ||
+		cookie.Expires.IsZero() || cookie.MaxAge != int(uiSessionLifetime/time.Second) {
 		t.Fatalf("session cookie missing or misconfigured: %+v", cookie)
+	}
+	if cookie.Value == "s3cret" {
+		t.Fatal("session cookie copied the reusable UI token")
+	}
+	if got := w.Header().Get("Strict-Transport-Security"); got != "max-age=31536000" {
+		t.Fatalf("HSTS header = %q", got)
 	}
 
 	// Follow-up navigation uses only the cookie, no token in the URL.
@@ -225,6 +233,17 @@ func TestUIAuthTokenHandOff(t *testing.T) {
 	srv.Handler().ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("cookie nav: %d", w.Code)
+	}
+
+	// A modified session is rejected.
+	tampered := *cookie
+	tampered.Value += "x"
+	req = httptest.NewRequest(http.MethodGet, "/kafka/", nil)
+	req.AddCookie(&tampered)
+	w = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("tampered cookie: %d", w.Code)
 	}
 
 	// Wrong token → 401.
@@ -238,6 +257,34 @@ func TestUIAuthTokenHandOff(t *testing.T) {
 		map[string]string{"Authorization": "Bearer s3cret"}, nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("bearer API: %d", w.Code)
+	}
+
+	// The session credential is not accepted as the reusable bearer token.
+	w = do(t, srv.Handler(), http.MethodGet, "/kafka/api/topics",
+		map[string]string{"Authorization": "Bearer " + cookie.Value}, nil)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("session used as bearer: %d", w.Code)
+	}
+}
+
+func TestUISessionTokenExpiresAndIsProcessBound(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	key := make([]byte, uiSessionKeyBytes)
+	key[0] = 1
+	token, err := newUISessionToken(key, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("new session token: %v", err)
+	}
+	if !validUISessionToken(key, token, now) {
+		t.Fatal("fresh session token was rejected")
+	}
+	if validUISessionToken(key, token, now.Add(time.Hour)) {
+		t.Fatal("expired session token was accepted")
+	}
+	otherKey := append([]byte(nil), key...)
+	otherKey[0] = 2
+	if validUISessionToken(otherKey, token, now) {
+		t.Fatal("session token from another process was accepted")
 	}
 }
 
