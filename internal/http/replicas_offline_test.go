@@ -60,8 +60,12 @@ func TestMetadataOnlyOfflineReplicasConfirmedByHandler(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := do(t, srv.Handler(), http.MethodGet, "/kafka/health/replicas", nil, nil)
-	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "orders") {
+	if w.Code != http.StatusServiceUnavailable || w.Body.String() != healthAlerting {
 		t.Fatalf("replicas health = %d %q", w.Code, w.Body.String())
+	}
+	// The public body stays coarse: it must not name the topic.
+	if strings.Contains(w.Body.String(), "orders") {
+		t.Fatalf("replicas health leaked topic name: %q", w.Body.String())
 	}
 }
 
@@ -71,7 +75,7 @@ func TestMissingMetadataIsNotHealthyReplicaObservation(t *testing.T) {
 	snap.Topics[0].ReplicaConfirmed = false
 	srv, _, _ := newTestServer(t, snap, "")
 	w := do(t, srv.Handler(), http.MethodGet, "/kafka/health/replicas", nil, nil)
-	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "unavailable") {
+	if w.Code != http.StatusServiceUnavailable || w.Body.String() != healthPollFailed {
 		t.Fatalf("missing metadata looked healthy: %d %q", w.Code, w.Body.String())
 	}
 }
