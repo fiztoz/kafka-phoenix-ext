@@ -9,8 +9,10 @@ package http
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -18,6 +20,7 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fiztoz/kafka-phoenix-ext/internal/poller"
@@ -64,9 +67,11 @@ type Deps struct {
 
 // Server is the kafka-phoenix-ext HTTP server.
 type Server struct {
-	deps Deps
-	tmpl *template.Template
-	icon []byte
+	deps       Deps
+	tmpl       *template.Template
+	icon       []byte
+	sessionsMu sync.Mutex
+	sessions   map[string]time.Time
 }
 
 // New parses templates and builds the server.
@@ -101,7 +106,12 @@ func New(deps Deps) (*Server, error) {
 			deps.LegacyCluster = ids[0]
 		}
 	}
-	return &Server{deps: deps, tmpl: tmpl, icon: icon}, nil
+	return &Server{
+		deps:     deps,
+		tmpl:     tmpl,
+		icon:     icon,
+		sessions: make(map[string]time.Time),
+	}, nil
 }
 
 // clusterHandler is a handler bound to one configured cluster id.
@@ -136,6 +146,10 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 	// Landing: the single cluster's dashboard, or the overview when several
 	// clusters are polled.
 	mux.HandleFunc("GET "+p+"/", s.securityHeaders(s.uiAuth(s.handleLanding)))
+	// Browser authentication uses a POST body so the reusable UI_TOKEN never
+	// appears in a request target. The handler redirects to the landing page
+	// after exchanging it for a distinct session credential.
+	mux.HandleFunc("POST "+p+"/session", s.securityHeaders(s.handleUISession))
 
 	for _, id := range s.deps.Clusters.Clusters() {
 		cp := p + "/c/" + id
@@ -205,12 +219,12 @@ func (s *Server) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 // Health endpoints are deliberately NOT behind this guard: Phoenix HTTP
 // monitors hit them without a Bearer token.
 //
-// Credential hand-off: a valid Authorization: Bearer or ui_token parameter
-// (the form Phoenix's gated /frame redirect uses) is exchanged for a session
-// cookie, because the extension's own links and form posts cannot carry the
-// token forward. The iframe embedding Phoenix is same-host, so the cookie is
-// first-party; SameSite=Lax keeps cross-site top-level POSTs from replaying
-// it.
+// A valid Authorization: Bearer credential is exchanged for a session cookie,
+// because the extension's own links and form posts cannot carry the header
+// forward. Browser hand-off is handled separately by POST /session; reusable
+// credentials are never accepted from a URL query. The iframe embedding
+// Phoenix is same-host, so the cookie is first-party; SameSite=Lax keeps
+// cross-site top-level POSTs from replaying it.
 func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		want := s.deps.UIToken
@@ -218,18 +232,16 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 			next(w, r)
 			return
 		}
+		if r.URL.Query().Has("ui_token") {
+			http.Error(w, "ui_token must not be supplied in the URL", http.StatusBadRequest)
+			return
+		}
 		// Session cookie from an earlier hand-off.
-		if c, err := r.Cookie(uiCookieName); err == nil &&
-			subtle.ConstantTimeCompare([]byte(c.Value), []byte(want)) == 1 {
+		if c, err := r.Cookie(uiCookieName); err == nil && s.validUISession(c.Value) {
 			next(w, r)
 			return
 		}
 		got := bearerToken(r)
-		if got == "" {
-			if err := r.ParseForm(); err == nil {
-				got = r.Form.Get("ui_token")
-			}
-		}
 		if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
 			if strings.Contains(r.URL.Path, "/api/") ||
 				strings.Contains(r.Header.Get("Accept"), "application/json") {
@@ -239,23 +251,90 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		// Valid credential: swap it for the session cookie so follow-up
-		// navigations inside the extension stay authenticated without the
-		// token reappearing in URLs.
-		http.SetCookie(w, &http.Cookie{
-			Name:     uiCookieName,
-			Value:    want,
-			Path:     uiCookiePath(s.deps.BasePath),
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-			MaxAge:   12 * 60 * 60,
-		})
+		if err := s.setUISession(w); err != nil {
+			http.Error(w, "could not create session", http.StatusInternalServerError)
+			return
+		}
 		next(w, r)
 	}
 }
 
-// uiCookieName is the session cookie set after a successful UI_TOKEN hand-off.
-const uiCookieName = "kafka_ui_session"
+const (
+	uiCookieName      = "kafka_ui_session"
+	uiSessionLifetime = 12 * time.Hour
+)
+
+// handleUISession exchanges a UI_TOKEN submitted in the request body for an
+// opaque session, then redirects to a URL that never contained the credential.
+// PostForm deliberately excludes query values parsed into Form.
+func (s *Server) handleUISession(w http.ResponseWriter, r *http.Request) {
+	if s.deps.UIToken == "" {
+		http.Redirect(w, r, JoinPath(s.deps.BasePath, "/"), http.StatusSeeOther)
+		return
+	}
+	if r.URL.Query().Has("ui_token") {
+		http.Error(w, "ui_token must not be supplied in the URL", http.StatusBadRequest)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid session hand-off", http.StatusBadRequest)
+		return
+	}
+	got := r.PostForm.Get("ui_token")
+	if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(s.deps.UIToken)) != 1 {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if err := s.setUISession(w); err != nil {
+		http.Error(w, "could not create session", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, JoinPath(s.deps.BasePath, "/"), http.StatusSeeOther)
+}
+
+// setUISession issues a random credential rather than copying the reusable
+// UI_TOKEN into browser state. Sessions expire both in the cookie and here.
+func (s *Server) setUISession(w http.ResponseWriter) error {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return err
+	}
+	value := base64.RawURLEncoding.EncodeToString(raw)
+	now := time.Now()
+	expires := now.Add(uiSessionLifetime)
+
+	s.sessionsMu.Lock()
+	for token, expiry := range s.sessions {
+		if !expiry.After(now) {
+			delete(s.sessions, token)
+		}
+	}
+	s.sessions[value] = expires
+	s.sessionsMu.Unlock()
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     uiCookieName,
+		Value:    value,
+		Path:     uiCookiePath(s.deps.BasePath),
+		Expires:  expires,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(uiSessionLifetime / time.Second),
+	})
+	return nil
+}
+
+func (s *Server) validUISession(value string) bool {
+	now := time.Now()
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	expires, ok := s.sessions[value]
+	if !ok || !expires.After(now) {
+		delete(s.sessions, value)
+		return false
+	}
+	return true
+}
 
 // uiCookiePath scopes the session cookie to the extension's Ingress prefix so
 // it is never sent to Phoenix or sibling extensions on the same host.

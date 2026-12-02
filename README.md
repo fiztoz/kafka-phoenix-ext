@@ -117,6 +117,13 @@ service principal only need their own broker list.
 | `UI_TOKEN` | no | — | optional bearer auth for dashboard/APIs (health stays open) |
 | `LOG_LEVEL` | no | `info` | slog level |
 
+When `UI_TOKEN` is set, browser integrations establish a session by submitting
+the token as an `application/x-www-form-urlencoded` `POST` field named
+`ui_token` to `{BASE_PATH}/session`. The response sets an opaque, expiring
+session cookie and redirects to `{BASE_PATH}/`. Do not place `UI_TOKEN` in an
+iframe URL or any other query string; query credentials are rejected. API
+clients continue to use `Authorization: Bearer <UI_TOKEN>`.
+
 `KAFKA_SASL_*`, `KAFKA_TLS_*`, `KAFKA_TOPIC_FILTER` and
 `KAFKA_INCLUDE_INTERNAL` are shared defaults; prefix any of them with a
 cluster id to override it for that cluster (`KAFKA_SUMMIT_SASL_USERNAME`,
