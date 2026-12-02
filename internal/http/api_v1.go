@@ -4,6 +4,8 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
+	"mime"
 	"net/http"
 	"strconv"
 
@@ -177,10 +179,28 @@ func (s *Server) handleV1Brokers(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleV1SetThreshold(w http.ResponseWriter, r *http.Request) {
 	cluster := r.PathValue("cluster")
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeJSONErr(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
+
 	var body ops.ThresholdRequest
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(&body); err != nil {
+		if requestBodyTooLarge(err) {
+			writeRequestTooLarge(w, r)
+			return
+		}
 		writeJSONErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		if requestBodyTooLarge(err) {
+			writeRequestTooLarge(w, r)
+			return
+		}
+		writeJSONErr(w, http.StatusBadRequest, "body must contain one JSON object")
 		return
 	}
 	if err := s.ops.SetThreshold(r.Context(), cluster, body); err != nil {
