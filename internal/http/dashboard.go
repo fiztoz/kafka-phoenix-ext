@@ -265,10 +265,12 @@ func (s *Server) handleTopicPage(w http.ResponseWriter, r *http.Request, cluster
 	}
 	data := struct {
 		pageData
-		Topic *poller.TopicView
+		Topic             *poller.TopicView
+		DashboardReadOnly bool
 	}{
-		pageData: s.dashboardData(cluster, snap),
-		Topic:    topic,
+		pageData:          s.dashboardData(cluster, snap),
+		Topic:             topic,
+		DashboardReadOnly: s.deps.Launch != nil && s.deps.Launch.HasSession(r),
 	}
 	s.render(w, "topic.html", data)
 }

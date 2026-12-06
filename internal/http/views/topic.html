@@ -57,7 +57,7 @@ h1.topic { font-family:var(--mono); font-variant-numeric:tabular-nums; overflow-
 
 <section class="panel">
   <h2 class="panel-h">Thresholds</h2>
-  <form class="form-grid" method="post" action="{{path $.BasePath "/thresholds"}}">
+  {{if not .DashboardReadOnly}}<form class="form-grid" method="post" action="{{path $.BasePath "/thresholds"}}">
     <input type="hidden" name="topic" value="{{.Topic.Name}}">
     <div class="field">
       <label for="warn">Warn at (bytes)</label>
@@ -73,7 +73,7 @@ h1.topic { font-family:var(--mono); font-variant-numeric:tabular-nums; overflow-
     </div>
     <button class="btn btn-solid" type="submit">Save thresholds</button>
     {{if .Topic.ThresholdBytes}}<button class="btn" type="submit" formaction="{{path $.BasePath "/thresholds/delete"}}" formmethod="post">Remove</button>{{end}}
-  </form>
+  </form>{{end}}
   <p class="form-note">
     The aggregate <span class="mono">/health/thresholds</span> and
     <span class="mono">/health/growth</span> monitors return 503 only after a limit holds

@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/fiztoz/kafka-phoenix-ext/internal/identity"
+	"github.com/fiztoz/kafka-phoenix-ext/internal/launchticket"
 	"github.com/fiztoz/kafka-phoenix-ext/internal/mcp"
 	"github.com/fiztoz/kafka-phoenix-ext/internal/ops"
 	"github.com/fiztoz/kafka-phoenix-ext/internal/poller"
@@ -66,6 +67,7 @@ func (s *Server) refreshThresholds(r *http.Request, cluster string) {
 
 // Deps wires the server.
 type Deps struct {
+	Launch            *launchticket.Receiver
 	BasePath          string // e.g. "/kafka"; "/" for local dev
 	UIToken           string // empty = protected UI routes unavailable by default
 	UnsafeAllowNoAuth bool   // explicit loopback-development opt-in; aggregate health is always open
@@ -161,10 +163,21 @@ func scoped(cluster string, h clusterHandler) http.HandlerFunc {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s.register(mux, s.deps.BasePath)
+	if launch := s.deps.Launch; launch != nil {
+		session := s.deps.BasePath + "/session"
+		mux.HandleFunc("POST "+session, s.securityHeaders(launch.Exchange))
+		mux.HandleFunc("GET "+session, s.securityHeaders(launch.Exchange))
+	}
 	if s.deps.BasePath != "/" {
 		s.register(mux, "/")
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.deps.Launch != nil && r.URL.Query().Has("ui_token") {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			http.Error(w, "Open this dashboard again from Phoenix.", http.StatusBadRequest)
+			return
+		}
 		if r.Body != nil {
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 		}
@@ -183,6 +196,9 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 	// Landing: the single cluster's dashboard, or the overview when several
 	// clusters are polled.
 	mux.HandleFunc("GET "+p+"/", s.securityHeaders(s.uiAuth(s.handleLanding)))
+	if s.deps.Launch != nil && prefix == s.deps.BasePath {
+		mux.HandleFunc("GET "+p+"/{$}", s.securityHeaders(s.dashboardAuth(s.handleLanding)))
+	}
 
 	// Programmatic API and MCP: per-caller scopes (see callerAuth). These
 	// are registered under BASE_PATH and, like every route, at the root.
@@ -213,11 +229,14 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 	for _, id := range s.deps.Clusters.Clusters() {
 		cp := p + "/c/" + id
 		// UI-token-guarded routes (fail closed when UI_TOKEN is empty).
-		mux.HandleFunc("GET "+cp, s.securityHeaders(s.uiAuth(scoped(id, s.handleDashboard))))
+		mux.HandleFunc("GET "+cp, s.securityHeaders(s.dashboardAuth(scoped(id, s.handleDashboard))))
 		mux.HandleFunc("GET "+cp+"/", s.securityHeaders(s.uiAuth(scoped(id, s.handleDashboard))))
-		mux.HandleFunc("GET "+cp+"/wallboard", s.securityHeaders(s.uiAuth(scoped(id, s.handleWallboard))))
-		mux.HandleFunc("GET "+cp+"/topic/{name}", s.securityHeaders(s.uiAuth(scoped(id, s.handleTopicPage))))
-		mux.HandleFunc("GET "+cp+"/broker/{broker}", s.securityHeaders(s.uiAuth(scoped(id, s.handleBrokerPage))))
+		if s.deps.Launch != nil && prefix == s.deps.BasePath {
+			mux.HandleFunc("GET "+cp+"/{$}", s.securityHeaders(s.dashboardAuth(scoped(id, s.handleDashboard))))
+		}
+		mux.HandleFunc("GET "+cp+"/wallboard", s.securityHeaders(s.dashboardAuth(scoped(id, s.handleWallboard))))
+		mux.HandleFunc("GET "+cp+"/topic/{name}", s.securityHeaders(s.dashboardAuth(scoped(id, s.handleTopicPage))))
+		mux.HandleFunc("GET "+cp+"/broker/{broker}", s.securityHeaders(s.dashboardAuth(scoped(id, s.handleBrokerPage))))
 		mux.HandleFunc("POST "+cp+"/thresholds", s.securityHeaders(limitThresholdBody(s.uiAuth(scoped(id, s.handleThresholdForm)))))
 		mux.HandleFunc("POST "+cp+"/thresholds/delete", s.securityHeaders(limitThresholdBody(s.uiAuth(scoped(id, s.handleThresholdDeleteForm)))))
 		mux.HandleFunc("GET "+cp+"/api/topics", s.securityHeaders(s.uiAuth(scoped(id, s.handleAPITopics))))
@@ -241,9 +260,9 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 	// Legacy unprefixed routes, bound to the legacy cluster. These exist so a
 	// single-cluster install upgrades without touching its Phoenix monitors.
 	if legacy := s.deps.LegacyCluster; legacy != "" {
-		mux.HandleFunc("GET "+p+"/wallboard", s.securityHeaders(s.uiAuth(scoped(legacy, s.handleWallboard))))
-		mux.HandleFunc("GET "+p+"/topic/{name}", s.securityHeaders(s.uiAuth(scoped(legacy, s.handleTopicPage))))
-		mux.HandleFunc("GET "+p+"/broker/{broker}", s.securityHeaders(s.uiAuth(scoped(legacy, s.handleBrokerPage))))
+		mux.HandleFunc("GET "+p+"/wallboard", s.securityHeaders(s.dashboardAuth(scoped(legacy, s.handleWallboard))))
+		mux.HandleFunc("GET "+p+"/topic/{name}", s.securityHeaders(s.dashboardAuth(scoped(legacy, s.handleTopicPage))))
+		mux.HandleFunc("GET "+p+"/broker/{broker}", s.securityHeaders(s.dashboardAuth(scoped(legacy, s.handleBrokerPage))))
 		mux.HandleFunc("POST "+p+"/thresholds", s.securityHeaders(limitThresholdBody(s.uiAuth(scoped(legacy, s.handleThresholdForm)))))
 		mux.HandleFunc("POST "+p+"/thresholds/delete", s.securityHeaders(limitThresholdBody(s.uiAuth(scoped(legacy, s.handleThresholdDeleteForm)))))
 		mux.HandleFunc("GET "+p+"/api/topics", s.securityHeaders(s.uiAuth(scoped(legacy, s.handleAPITopics))))
@@ -258,6 +277,27 @@ func (s *Server) register(mux *http.ServeMux, prefix string) {
 		mux.HandleFunc("GET "+p+"/health/replicas", s.securityHeaders(scoped(legacy, s.handleHealthReplicas)))
 		mux.HandleFunc("GET "+p+"/health/growth", s.securityHeaders(scoped(legacy, s.handleHealthGrowth)))
 		mux.HandleFunc("GET "+p+"/health/brokers", s.securityHeaders(scoped(legacy, s.handleHealthBrokers)))
+	}
+}
+
+// dashboardAuth is used exclusively for read-only HTML views. Existing API,
+// MCP, mutation and detailed monitor handlers retain their own authentication.
+func (s *Server) dashboardAuth(next http.HandlerFunc) http.HandlerFunc {
+	legacy := s.uiAuth(next)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if launch := s.deps.Launch; launch != nil {
+			if launch.HasSession(r) {
+				next(w, r)
+				return
+			}
+			// Browser sessions from earlier versions and independently
+			// authorized requests retain the existing UI access policy.
+			if _, err := r.Cookie(uiCookieName); err != nil && bearerToken(r) == "" {
+				http.Error(w, "Open this dashboard again from Phoenix.", http.StatusUnauthorized)
+				return
+			}
+		}
+		legacy(w, r)
 	}
 }
 
