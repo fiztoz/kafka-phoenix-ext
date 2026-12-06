@@ -341,6 +341,9 @@ func (s *Server) handleBrokerPage(w http.ResponseWriter, r *http.Request, cluste
 				row.LeaderParts++
 				row.LeaderBytes += pu.SizeBytes
 				leaderParts++
+				if !pu.SizeKnown {
+					continue
+				}
 				leaderBytes += pu.SizeBytes
 				leaders = append(leaders, leaderPartitionRow{Topic: t.Name, Partition: pu.Partition, SizeBytes: pu.SizeBytes})
 			}

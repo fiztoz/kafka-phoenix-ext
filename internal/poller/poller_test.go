@@ -116,7 +116,7 @@ func cluster(topic string, bytes int64) *kafka.ClusterSnapshot {
 			{
 				Name: topic, Partitions: 1, Replicas: 3,
 				StorageBytes: bytes, LeaderBytes: bytes / 3,
-				Parts: []kafka.PartitionUse{{Partition: 0, Leader: 1, Replicas: []int32{1, 2, 3}, ISR: []int32{1, 2, 3}, SizeBytes: bytes / 3}},
+				Parts: []kafka.PartitionUse{{Partition: 0, Leader: 1, Replicas: []int32{1, 2, 3}, ISR: []int32{1, 2, 3}, SizeKnown: true, SizeBytes: bytes / 3}},
 			},
 		},
 		TotalBytes: bytes,
@@ -402,12 +402,16 @@ func TestHoursToLimitForecast(t *testing.T) {
 func TestPartitionSkew(t *testing.T) {
 	c := cluster("orders", 1200)
 	c.Topics[0].Parts = []kafka.PartitionUse{
-		{Partition: 0, Leader: 1, SizeBytes: 900},
-		{Partition: 1, Leader: 1, SizeBytes: 100},
-		{Partition: 2, Leader: 1, SizeBytes: 200},
+		{Partition: 0, Leader: 1, SizeKnown: true, SizeBytes: 900},
+		{Partition: 1, Leader: 1, SizeKnown: true, SizeBytes: 100},
+		{Partition: 2, Leader: 1, SizeKnown: true, SizeBytes: 200},
 	}
 	if got := partitionSkew(c.Topics[0].Parts); got < 2.24 || got > 2.26 {
 		t.Fatalf("partition skew = %f, want ~2.25 (900/400)", got)
+	}
+	parts := []kafka.PartitionUse{{SizeKnown: true, SizeBytes: 100}, {SizeKnown: true}, {}}
+	if got := partitionSkew(parts); got != 2 {
+		t.Fatalf("one full, one empty and one unmeasured partition: skew = %v, want 2", got)
 	}
 	if got := partitionSkew(c.Topics[0].Parts[:1]); got != 0 {
 		t.Fatalf("single partition skew = %f, want 0", got)
@@ -426,7 +430,7 @@ func clusterSkewed() *kafka.ClusterSnapshot {
 			{
 				Name: "orders", Partitions: 1, Replicas: 2,
 				StorageBytes: 1000, LeaderBytes: 500,
-				Parts: []kafka.PartitionUse{{Partition: 0, Leader: 1, Replicas: []int32{1, 2}, ISR: []int32{1, 2}, SizeBytes: 500}},
+				Parts: []kafka.PartitionUse{{Partition: 0, Leader: 1, Replicas: []int32{1, 2}, ISR: []int32{1, 2}, SizeKnown: true, SizeBytes: 500}},
 			},
 		},
 		TotalBytes: 1000,

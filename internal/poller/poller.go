@@ -79,8 +79,8 @@ type Snapshot struct {
 	SkewBrokerID  int32   // hottest broker in the last sample (-1 = unknown)
 	SkewSharePct  float64 // hottest broker's share of broker-reported bytes
 
-	// SizeIncomplete means the visible byte totals omit a failed broker or
-	// directory. Alarms and the growth baseline stay on the last complete sample.
+	// SizeIncomplete means broker totals omit a directory, broker or assigned
+	// replica. Topics with complete observations may still advance.
 	SizeIncomplete bool
 	// MetadataUnavailable means replica health is unknown, not healthy.
 	MetadataUnavailable bool
@@ -431,7 +431,8 @@ func (p *Poller) applyThresholdsLocked() {
 		}
 		tv.ThresholdBytes = &thr.ThresholdBytes
 		tv.WarnBytes = thr.WarnBytes
-		if tv.StorageBytes < thr.ThresholdBytes {
+		// A partial poll can display fewer bytes than the last complete sample.
+		if p.prev[tv.Name].bytes < thr.ThresholdBytes {
 			tv.OverStreak = 0
 			tv.ConfirmedOver = false
 		}
@@ -475,7 +476,7 @@ func partitionSkew(parts []kafka.PartitionUse) float64 {
 	var total, max int64
 	n := 0
 	for _, pu := range parts {
-		if pu.SizeBytes <= 0 {
+		if !pu.SizeKnown {
 			continue
 		}
 		total += pu.SizeBytes

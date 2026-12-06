@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/fiztoz/kafka-phoenix-ext/internal/kafka"
+	"github.com/twmb/franz-go/pkg/kadm"
 )
 
 func TestIncompleteSizeDoesNotClearAlarmOrBaseline(t *testing.T) {
@@ -59,6 +60,74 @@ func TestIncompleteSizeDoesNotClearAlarmOrBaseline(t *testing.T) {
 	}
 	if !tv.ConfirmedOver || st.states["orders"].StorageBytes != 2000 || st.states["orders"].PrevBytes != 2000 {
 		t.Fatalf("after recovery: view=%+v store=%+v", tv, st.states["orders"])
+	}
+}
+
+func TestMissingAssignedCopyPreservesBrokerSkewAndCompleteTopics(t *testing.T) {
+	meta := kadm.Metadata{Topics: kadm.TopicDetails{
+		"orders":  {Partitions: kadm.PartitionDetails{0: {Leader: 0, Replicas: []int32{0}}}},
+		"delayed": {Partitions: kadm.PartitionDetails{0: {Leader: 0, Replicas: []int32{0, 1}}}},
+	}}
+	for _, visibility := range []string{"visible", "filtered"} {
+		t.Run(visibility, func(t *testing.T) {
+			opts := kafka.DescribeOptions{TopicAllowed: func(name string) bool {
+				return name == "orders" || visibility == "visible"
+			}}
+			directories := kadm.DescribedAllLogDirs{
+				0: {"/data": {Topics: kadm.DescribedLogDirTopics{
+					"orders": {0: {Size: 100}}, "delayed": {0: {Size: 100}},
+				}}},
+				1: {"/data": {Topics: kadm.DescribedLogDirTopics{"delayed": {0: {Size: 10}}}}},
+			}
+			ctx := context.Background()
+			src, st := &fakeSource{}, newFakeStore()
+			p := newTestPoller(ctx, t, src, st)
+			if err := st.setThreshold("orders", 150); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.setThreshold("delayed", 105); err != nil {
+				t.Fatal(err)
+			}
+			poll := func() {
+				src.set(kafka.Aggregate(directories, &meta, opts))
+				p.PollOnce(ctx)
+			}
+			poll()
+			poll()
+			complete := p.Snapshot()
+			if !complete.SkewConfirmed || complete.SizeIncomplete {
+				t.Fatal("expected a complete, skewed sample")
+			}
+			// Both directories answer, but one assigned copy disappears. The
+			// broker share would now be 100%, even when its topic is filtered.
+			delete(directories[1]["/data"].Topics, "delayed")
+			directories[0]["/data"].Topics["orders"][0] = kadm.DescribedLogDirPartition{Size: 200}
+			poll()
+			poll()
+			p.RefreshThresholds(ctx)
+			partial := p.Snapshot()
+			if !partial.SizeIncomplete || partial.SkewStreak != complete.SkewStreak || partial.SkewSharePct != complete.SkewSharePct {
+				t.Fatalf("skew advanced from %d/%.1f to %d/%.1f on missing replica", complete.SkewStreak, complete.SkewSharePct, partial.SkewStreak, partial.SkewSharePct)
+			}
+			if !st.states["orders"].ConfirmedOver || st.states["orders"].StorageBytes != 200 {
+				t.Fatalf("complete topic did not advance: %+v", st.states["orders"])
+			}
+			if visibility == "visible" {
+				for _, topic := range partial.Topics {
+					if topic.Name == "delayed" && (!topic.SizeIncomplete || !topic.ConfirmedOver) {
+						t.Fatalf("partial topic lost alarm: %+v", topic)
+					}
+				}
+				if st.states["delayed"].StorageBytes != 110 {
+					t.Fatal("partial topic replaced durable baseline")
+				}
+			}
+			directories[1]["/data"].Topics["delayed"] = map[int32]kadm.DescribedLogDirPartition{0: {Size: 300}}
+			poll()
+			if snap := p.Snapshot(); snap.SizeIncomplete || snap.SkewConfirmed || snap.SkewStreak != 0 {
+				t.Fatal("complete, balanced sample did not clear skew")
+			}
+		})
 	}
 }
 

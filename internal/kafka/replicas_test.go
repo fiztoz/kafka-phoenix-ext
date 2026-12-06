@@ -6,6 +6,45 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 )
 
+func TestAggregateMatchesMeasurementsToAssignedReplicas(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		brokers    []int32
+		incomplete bool
+		hasLeader  bool
+	}{
+		{"all replicas", []int32{0, 1}, false, true},
+		{"missing follower", []int32{0}, true, true},
+		{"missing leader", []int32{1}, true, false},
+		{"unassigned copy cannot replace follower", []int32{0, 2}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			described := kadm.DescribedAllLogDirs{}
+			var wantStorage int64
+			for _, broker := range tc.brokers {
+				// The leader has an actual zero-byte log. Followers have data.
+				size := int64(broker) * 128
+				wantStorage += size
+				described[broker] = kadm.DescribedLogDirs{"/data": {
+					Topics: kadm.DescribedLogDirTopics{"orders": {0: {Size: size, OffsetLag: int64(broker)}}},
+				}}
+			}
+			meta := kadm.Metadata{Topics: kadm.TopicDetails{"orders": {
+				Partitions: kadm.PartitionDetails{0: {Leader: 0, Replicas: []int32{0, 1}}},
+			}}}
+			topic := Aggregate(described, &meta, DescribeOptions{}).Topics[0]
+			if topic.SizeIncomplete != tc.incomplete || topic.StorageBytes != wantStorage {
+				t.Errorf("storage = %d, incomplete = %v; want %d, %v",
+					topic.StorageBytes, topic.SizeIncomplete, wantStorage, tc.incomplete)
+			}
+			part := topic.Parts[0]
+			if part.SizeKnown != tc.hasLeader || part.SizeBytes != 0 || part.OffsetLag != 0 || topic.LeaderBytes != 0 {
+				t.Errorf("leader measurement = %+v, topic leader bytes = %d", part, topic.LeaderBytes)
+			}
+		})
+	}
+}
+
 func TestAggregateMetadataOnlyOfflinePartition(t *testing.T) {
 	meta := kadm.Metadata{
 		Cluster:    "c",

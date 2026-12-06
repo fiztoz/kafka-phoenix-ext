@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -26,8 +27,8 @@ type PartitionUse struct {
 	UnderRep  bool
 	Offline   bool
 
-	// SizeKnown is false when no directory reported a size. A zero SizeBytes
-	// with SizeKnown false is an unavailable measurement, not an empty log.
+	// SizeKnown indicates a measured leader size, or a single reported copy
+	// when partition metadata is unavailable.
 	SizeKnown bool
 	// ReplicaKnown is false when Metadata did not describe this partition.
 	// Unknown replica state must not be treated as healthy.
@@ -70,11 +71,14 @@ type ClusterSnapshot struct {
 	Brokers      []BrokerUse // sorted by ID
 	Topics       []TopicUse  // sorted by StorageBytes desc
 	BrokerErrors []string    // per-broker/dir/metadata issues that did not fail the poll
-	TotalBytes   int64       // sum of TopicUse.StorageBytes (incl. filtered-out topics)
+	TotalBytes   int64       // sum of visible topic storage; broker totals also include filtered topics
 
 	// SizeIncomplete is true when a broker or directory failure omitted bytes.
 	// The totals stay visible, but they are not a complete growth baseline.
 	SizeIncomplete bool
+	// MissingReplicaSizes means an assigned copy was absent from the log-dir
+	// results, including for hidden topics. Broker skew uses every topic.
+	MissingReplicaSizes bool
 	// MetadataUnavailable is true when topic metadata could not be loaded.
 	// Replica health is then unknown, not healthy.
 	MetadataUnavailable bool
@@ -246,6 +250,10 @@ func Aggregate(described kadm.DescribedAllLogDirs, meta *kadm.Metadata, o Descri
 			// the diagnostic when the slice header's length is already fixed.
 			brokerErrs = append(brokerErrs, fmt.Sprintf("topic %s metadata: %v", name, ta.metaErr))
 		}
+		missingSizes := ta.missingReplicaSizes()
+		if missingSizes {
+			snap.MissingReplicaSizes = true
+		}
 		allowed := o.TopicAllowed == nil || o.TopicAllowed(name)
 		if ta.internal && !o.IncludeInternal || !allowed {
 			continue
@@ -253,6 +261,7 @@ func Aggregate(described kadm.DescribedAllLogDirs, meta *kadm.Metadata, o Descri
 		tu := TopicUse{
 			Name: name, IsInternal: ta.internal, StorageBytes: ta.storage,
 			ReplicaUnavailable: ta.metaPart == nil || ta.metaErr != nil,
+			SizeIncomplete:     missingSizes,
 		}
 		if ta.metaPart != nil {
 			tu.Partitions = len(ta.metaPart)
@@ -278,19 +287,13 @@ func Aggregate(described kadm.DescribedAllLogDirs, meta *kadm.Metadata, o Descri
 			} else {
 				tu.ReplicaUnavailable = true
 			}
-			if len(entries) > 0 {
-				pu.SizeKnown = true
-			}
 			for _, e := range entries {
 				tu.Replicas++
-				if e.broker == pu.Leader {
+				if e.broker == pu.Leader || (!pu.ReplicaKnown && len(entries) == 1) {
+					pu.SizeKnown = true
 					pu.SizeBytes = e.size
 					pu.OffsetLag = e.lag
 				}
-			}
-			if pu.SizeBytes == 0 && len(entries) == 1 {
-				pu.SizeBytes = entries[0].size // 1 copy: it is the leader
-				pu.OffsetLag = entries[0].lag
 			}
 			if pu.UnderRep {
 				tu.UnderRep++
@@ -306,12 +309,6 @@ func Aggregate(described kadm.DescribedAllLogDirs, meta *kadm.Metadata, o Descri
 		}
 		if tu.Partitions == 0 {
 			tu.Partitions = len(tu.Parts)
-		}
-		for _, pu := range tu.Parts {
-			if pu.ReplicaKnown && len(pu.Replicas) > 0 && !pu.SizeKnown {
-				tu.SizeIncomplete = true
-				break
-			}
 		}
 		snap.Topics = append(snap.Topics, tu)
 	}
@@ -336,6 +333,17 @@ func Aggregate(described kadm.DescribedAllLogDirs, meta *kadm.Metadata, o Descri
 		snap.TotalBytes += snap.Topics[i].StorageBytes
 	}
 	return snap
+}
+
+func (ta *topicAgg) missingReplicaSizes() bool {
+	for partition, detail := range ta.metaPart {
+		for _, broker := range detail.Replicas {
+			if !slices.ContainsFunc(ta.entries[partition], func(e partitionEntry) bool { return e.broker == broker }) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func partitionIDs(ta *topicAgg) []int32 {

@@ -160,7 +160,7 @@ func fixtureSnapshot() poller.Snapshot {
 			ReplicaConfirmed: true,
 			Parts: []kafka.PartitionUse{{
 				Partition: 0, Leader: 1, Replicas: []int32{1, 2}, ISR: []int32{1},
-				SizeBytes: 450, OffsetLag: 10, UnderRep: true,
+				SizeKnown: true, SizeBytes: 450, OffsetLag: 10, UnderRep: true,
 			}},
 		}},
 	}
@@ -340,6 +340,21 @@ func TestTopicDetailWireParity(t *testing.T) {
 			"size_bytes":450,"offset_lag":10,"under_replicated":true,"offline":false
 		}]
 	}`)
+}
+
+func TestTopicDetailDistinguishesMissingAndEmptySizes(t *testing.T) {
+	svc, src, _ := newFixtureService()
+	snap := src.snaps["prod"]
+	snap.Topics[0].SizeIncomplete = true
+	snap.Topics[0].Parts = []kafka.PartitionUse{{Partition: 0, SizeKnown: true}, {Partition: 1}}
+	src.snaps["prod"] = snap
+	detail, err := svc.Topic("prod", "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !detail.Topic.SizeIncomplete || detail.Partitions[0].SizeUnavailable || !detail.Partitions[1].SizeUnavailable {
+		t.Fatalf("topic detail lost measurement status: %+v", detail)
+	}
 }
 
 func TestTopicDetailEmptyPartitions(t *testing.T) {

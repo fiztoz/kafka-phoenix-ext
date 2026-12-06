@@ -36,7 +36,7 @@ h1.topic { font-family:var(--mono); font-variant-numeric:tabular-nums; overflow-
 {{end}}
 
 <div class="cards">
-  <div class="card"><div class="k">Size, all replicas</div><div class="v accent">{{bytes .Topic.StorageBytes}}</div><div class="d">{{pct .Topic.StorageBytes .TotalBytes}} of cluster</div></div>
+  <div class="card"><div class="k">Size, all replicas</div><div class="v accent">{{bytes .Topic.StorageBytes}}</div><div class="d">{{if .Topic.SizeIncomplete}}Partial measurement{{else}}{{pct .Topic.StorageBytes .TotalBytes}} of cluster{{end}}</div></div>
   <div class="card"><div class="k">Data, leaders</div><div class="v">{{bytes .Topic.LeaderBytes}}</div></div>
   <div class="card"><div class="k">Growth</div><div class="v">{{growth .Topic.GrowthPerHour}}</div>{{if .Topic.HoursToLimit}}<div class="d">~{{numv .Topic.HoursToLimit}}h to limit</div>{{end}}</div>
   <div class="card"><div class="k">Partitions / RF</div><div class="v">{{.Topic.Partitions}} / {{rf .Topic.Replicas .Topic.Partitions}}</div></div>
@@ -101,10 +101,10 @@ h1.topic { font-family:var(--mono); font-variant-numeric:tabular-nums; overflow-
 <tr>
   <td class="mono">{{.Partition}}</td>
   <td class="num">{{.Leader}}</td>
-  <td class="num">{{bytes .SizeBytes}}</td>
+  <td class="num">{{if .SizeKnown}}{{bytes .SizeBytes}}{{else}}—{{end}}</td>
   <td class="num">{{join .Replicas}}</td>
   <td class="num">{{join .ISR}}</td>
-  <td class="num">{{.OffsetLag}}</td>
+  <td class="num">{{if .SizeKnown}}{{.OffsetLag}}{{else}}—{{end}}</td>
   <td>
     {{if .UnderRep}}<span class="badge bad">under-replicated</span>{{end}}
     {{if .Offline}}<span class="badge bad">offline replica</span>{{end}}

@@ -151,8 +151,8 @@ func sampleSnapshot() poller.Snapshot {
 				OverStreak:     2,
 				ConfirmedOver:  true,
 				Parts: []kafka.PartitionUse{
-					{Partition: 0, Leader: 0, Replicas: []int32{0, 1}, ISR: []int32{0, 1}, SizeBytes: 512},
-					{Partition: 1, Leader: 0, Replicas: []int32{0, 1}, ISR: []int32{0}, SizeBytes: 512, UnderRep: true},
+					{Partition: 0, Leader: 0, Replicas: []int32{0, 1}, ISR: []int32{0, 1}, SizeKnown: true, SizeBytes: 512},
+					{Partition: 1, Leader: 0, Replicas: []int32{0, 1}, ISR: []int32{0}, SizeKnown: true, SizeBytes: 512, UnderRep: true},
 				},
 			},
 			{Name: "events", Partitions: 1, Replicas: 2, StorageBytes: 1024, LeaderBytes: 512},
@@ -595,6 +595,22 @@ func TestThresholdRequestBodyLimit(t *testing.T) {
 			t.Fatal("authentication read the streamed form body")
 		}
 	})
+}
+
+func TestTopicPageDistinguishesUnmeasuredAndEmptyLogs(t *testing.T) {
+	snap := sampleSnapshot()
+	snap.Topics[0].SizeIncomplete = true
+	snap.Topics[0].Parts = []kafka.PartitionUse{
+		{Partition: 0, Leader: 1, SizeKnown: true},
+		{Partition: 1, Leader: 1},
+	}
+	srv, _, _ := newTestServer(t, snap, "")
+	w := do(t, srv.Handler(), http.MethodGet, "/kafka/topic/orders", nil, nil)
+	body := w.Body.String()
+	if w.Code != http.StatusOK || !strings.Contains(body, "Partial measurement") ||
+		!strings.Contains(body, `<td class="num">0 B</td>`) || strings.Count(body, `<td class="num">—</td>`) < 2 {
+		t.Fatalf("topic page did not distinguish an empty leader from missing size and lag: %d", w.Code)
+	}
 }
 
 func TestDashboardAndTopicPages(t *testing.T) {

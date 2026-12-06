@@ -105,8 +105,8 @@ func v1Snapshot(cluster string) poller.Snapshot {
 				PartitionSkew:  2.5,
 				HoursToLimit:   &hours,
 				Parts: []kafka.PartitionUse{
-					{Partition: 0, Leader: 0, Replicas: []int32{0, 1}, ISR: []int32{0, 1}, SizeBytes: 4096},
-					{Partition: 1, Leader: 1, Replicas: []int32{0, 1}, ISR: []int32{1}, SizeBytes: 4096, UnderRep: true},
+					{Partition: 0, Leader: 0, Replicas: []int32{0, 1}, ISR: []int32{0, 1}, SizeKnown: true, SizeBytes: 4096},
+					{Partition: 1, Leader: 1, Replicas: []int32{0, 1}, ISR: []int32{1}, SizeKnown: true, SizeBytes: 4096, UnderRep: true},
 				},
 			},
 			{
@@ -115,7 +115,7 @@ func v1Snapshot(cluster string) poller.Snapshot {
 				LeaderBytes:  1024,
 				Stale:        true,
 				Parts: []kafka.PartitionUse{
-					{Partition: 0, Leader: 1, Replicas: []int32{1}, ISR: []int32{1}, SizeBytes: 1024},
+					{Partition: 0, Leader: 1, Replicas: []int32{1}, ISR: []int32{1}, SizeKnown: true, SizeBytes: 1024},
 				},
 			},
 			{
@@ -128,8 +128,8 @@ func v1Snapshot(cluster string) poller.Snapshot {
 				GrowthConfirmed: true,
 				PartitionSkew:   4.5,
 				Parts: []kafka.PartitionUse{
-					{Partition: 0, Leader: 0, Replicas: []int32{0, 1}, ISR: []int32{0, 1}, SizeBytes: 2048},
-					{Partition: 1, Leader: 1, Replicas: []int32{0, 1}, ISR: []int32{1}, SizeBytes: 2048},
+					{Partition: 0, Leader: 0, Replicas: []int32{0, 1}, ISR: []int32{0, 1}, SizeKnown: true, SizeBytes: 2048},
+					{Partition: 1, Leader: 1, Replicas: []int32{0, 1}, ISR: []int32{1}, SizeKnown: true, SizeBytes: 2048},
 				},
 			},
 		},

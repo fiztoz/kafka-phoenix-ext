@@ -90,7 +90,7 @@
   </td>
   <td class="num">
     <span class="share"><span class="bar-outer"><span class="bar-inner" style="width:{{pct .StorageBytes $.TotalBytes}}"></span></span>{{bytes .StorageBytes}}</span>
-    <span class="cellsub">{{pct .StorageBytes $.TotalBytes}} of cluster</span>
+    <span class="cellsub">{{if .SizeIncomplete}}Partial measurement{{else}}{{pct .StorageBytes $.TotalBytes}} of cluster{{end}}</span>
   </td>
   <td class="num col-optional">{{bytes .LeaderBytes}}</td>
   <td class="num">
