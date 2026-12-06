@@ -66,6 +66,7 @@ type Topic struct {
 	Partitions     int    `json:"partitions"`
 	Replicas       int    `json:"replicas"`
 	StorageBytes   int64  `json:"storage_bytes"`
+	SizeIncomplete bool   `json:"size_incomplete,omitempty"`
 	LeaderBytes    int64  `json:"leader_bytes"`
 	GrowthPerHour  int64  `json:"growth_per_hour"`
 	PrevBytes      int64  `json:"prev_bytes"`
@@ -88,14 +89,15 @@ type Topic struct {
 
 // Partition is one partition on the wire (legacy apiPartition shape).
 type Partition struct {
-	Partition int32   `json:"partition"`
-	Leader    int32   `json:"leader"`
-	Replicas  []int32 `json:"replicas"`
-	ISR       []int32 `json:"isr"`
-	SizeBytes int64   `json:"size_bytes"`
-	OffsetLag int64   `json:"offset_lag"`
-	UnderRep  bool    `json:"under_replicated"`
-	Offline   bool    `json:"offline"`
+	Partition       int32   `json:"partition"`
+	Leader          int32   `json:"leader"`
+	Replicas        []int32 `json:"replicas"`
+	ISR             []int32 `json:"isr"`
+	SizeBytes       int64   `json:"size_bytes"`
+	OffsetLag       int64   `json:"offset_lag"`
+	SizeUnavailable bool    `json:"size_unavailable,omitempty"`
+	UnderRep        bool    `json:"under_replicated"`
+	Offline         bool    `json:"offline"`
 }
 
 // Broker is one broker's storage totals (legacy apiBroker shape).
@@ -313,6 +315,7 @@ func toTopic(t poller.TopicView) Topic {
 		Partitions:     t.Partitions,
 		Replicas:       t.Replicas,
 		StorageBytes:   t.StorageBytes,
+		SizeIncomplete: t.SizeIncomplete,
 		LeaderBytes:    t.LeaderBytes,
 		GrowthPerHour:  t.GrowthPerHour,
 		PrevBytes:      t.PrevBytes,
@@ -348,14 +351,15 @@ func (s *Service) Topic(cluster, name string) (TopicDetail, error) {
 		parts := make([]Partition, 0, len(t.Parts))
 		for _, p := range t.Parts {
 			parts = append(parts, Partition{
-				Partition: p.Partition,
-				Leader:    p.Leader,
-				Replicas:  p.Replicas,
-				ISR:       p.ISR,
-				SizeBytes: p.SizeBytes,
-				OffsetLag: p.OffsetLag,
-				UnderRep:  p.UnderRep,
-				Offline:   p.Offline,
+				Partition:       p.Partition,
+				Leader:          p.Leader,
+				Replicas:        p.Replicas,
+				ISR:             p.ISR,
+				SizeBytes:       p.SizeBytes,
+				OffsetLag:       p.OffsetLag,
+				SizeUnavailable: !p.SizeKnown,
+				UnderRep:        p.UnderRep,
+				Offline:         p.Offline,
 			})
 		}
 		return TopicDetail{

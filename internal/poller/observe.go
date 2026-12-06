@@ -30,7 +30,7 @@ func (p *Poller) observeLocked(described *kafka.ClusterSnapshot, now time.Time) 
 	p.snap.TotalBytes = described.TotalBytes
 	p.snap.Brokers = append([]kafka.BrokerUse(nil), described.Brokers...)
 	p.snap.BrokerErrors = append([]string(nil), described.BrokerErrors...)
-	p.snap.SizeIncomplete = described.SizeIncomplete
+	p.snap.SizeIncomplete = described.SizeIncomplete || described.MissingReplicaSizes
 	p.snap.MetadataUnavailable = described.MetadataUnavailable
 	p.snap.StorageError = storageErr
 
@@ -64,12 +64,12 @@ func (p *Poller) observeLocked(described *kafka.ClusterSnapshot, now time.Time) 
 	}
 	p.snap.Topics = topics
 
-	if described.SizeIncomplete {
+	if p.snap.SizeIncomplete {
 		// Partial broker bytes are visible above, but they must not create
 		// or clear a skew alarm.
 		p.snap.SkewStreak = p.skewStreak
 		p.snap.SkewConfirmed = p.skewStreak >= confirmSamples
-		return nil
+		return rows
 	}
 
 	hotID, share, over := evaluateSkew(described.Brokers, p.skew)
