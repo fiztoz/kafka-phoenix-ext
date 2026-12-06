@@ -231,7 +231,7 @@ normal secret-management workflow; do **not** commit credential values:
 | `kafka-harbor-client` | `username`, `password`, `ca.pem` | harbor SASL principal and PEM CA bundle |
 | `kafka-summit-client` | `username`, `password`, `ca.pem` | summit SASL principal and PEM CA bundle |
 | `kafka-phoenix-ext-db` | `dsn` | dedicated MariaDB schema DSN |
-| `kafka-phoenix-ext` | `ui-token`, `phoenix-identity-secret` (optional) | dashboard/API bearer token shared with Phoenix; optional gateway identity signing secret |
+| `kafka-phoenix-ext` | `ui-token`, `phoenix-identity-secret` (optional) | Kafka dashboard/API bearer token and optional gateway identity signing secret |
 
 ```yaml
 env:
@@ -298,8 +298,10 @@ Remove any old `KAFKA_BROKERS` entry, including one injected through `envFrom`;
 it cannot coexist with `KAFKA_CLUSTERS`. Keep pod liveness/readiness probes on
 `/kafka/health/live` (Phoenix chart: `readinessPath: /health/live`) so one
 Kafka outage does not remove the cached dashboard from the Service.
-Set `UI_TOKEN` through a Secret reference and use the same token in the Phoenix
-extension integration. Without it, dashboards, legacy APIs, threshold forms,
+Set `UI_TOKEN` through a Secret reference on the extension. The current Phoenix
+chart rejects the retired `extensions[].uiToken` field and redirects the browser
+to the dashboard without credentials. An iframe needs an existing Kafka session
+or a request authenticated by Kafka. Without `UI_TOKEN`, dashboards, legacy APIs, threshold forms,
 and per-topic probes return `503` unless loopback development mode is explicitly
 enabled. Aggregate probes remain unauthenticated and return only coarse status;
 restrict their exposure with your Ingress/firewall policy as needed.
@@ -460,9 +462,9 @@ Resolved per request, in that order:
    legacy dashboard/API writes too, so never proxy that mode to remote callers.
 
 A missing or insufficient scope is `403` `missing scope: <scope>`. Query
-parameters (`?ui_token=…`) remain accepted on UI-authenticated routes for the
-Phoenix frame hand-off pending [#15](https://github.com/fiztoz/kafka-phoenix-ext/pull/15),
-not by `/api/v1` or `/mcp`. If only `PHOENIX_IDENTITY_SECRET` is set, direct
+parameters (`?ui_token=…`) remain accepted on UI-authenticated routes for
+compatibility with older Phoenix installations. The `/api/v1` and `/mcp`
+endpoints reject query authentication. If only `PHOENIX_IDENTITY_SECRET` is set, direct
 calls that do not come through the gateway are refused.
 
 The identity token is a compact HS256 JWT that the gateway signs per request:

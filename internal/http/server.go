@@ -309,8 +309,8 @@ func writeRequestTooLarge(w http.ResponseWriter, r *http.Request) {
 // A missing UI_TOKEN fails closed unless loopback development mode is enabled.
 // Aggregate health stays open so Phoenix monitors can read coarse status.
 //
-// Credential hand-off: a valid Authorization: Bearer or ui_token parameter
-// (the form Phoenix's gated /frame redirect uses) is exchanged for a session
+// Credential hand-off: a valid Authorization: Bearer or legacy ui_token
+// parameter is exchanged for a session
 // cookie, because the extension's own links and form posts cannot carry the
 // token forward. The iframe embedding Phoenix is same-host, so the cookie is
 // first-party; SameSite=Lax keeps cross-site top-level POSTs from replaying
