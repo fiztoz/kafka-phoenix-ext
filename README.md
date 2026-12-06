@@ -122,8 +122,14 @@ service principal only need their own broker list.
 | `DATABASE_ENGINE` | no | inferred | `mariadb` \| `sqlite` |
 | `BASE_PATH` | no | `/kafka` | must equal the chart `path` value |
 | `LISTEN_ADDR` | no | `:8080` | non-root ports only in the container |
-| `UI_TOKEN` | no | — | bearer credential for dashboard, legacy API, and per-topic probes; those routes return 503 without it unless loopback development mode is enabled |
+| `UI_TOKEN` | no | — | bearer credential for dashboard, legacy API, and per-topic probes; required for legacy write and per-topic probe access outside loopback development mode |
 | `UI_UNSAFE_ALLOW_NO_AUTH` | no | `false` | with no UI token, allows anonymous UI/legacy access only on a literal loopback `LISTEN_ADDR` (e.g. `127.0.0.1:8080`); with neither credential configured, also enables read-only `/api/v1` and `/mcp` |
+| `PHOENIX_LAUNCH_MODE` | no | ingress | Leave empty or set `ingress` for the existing flow. Set `ticket-v1` for [Phoenix dashboard tickets](#phoenix-dashboard-tickets). |
+| `PHOENIX_LAUNCH_EXTENSION_ID` | ticket mode | — | Exact catalog ID registered in Phoenix |
+| `PHOENIX_LAUNCH_ORIGIN` | ticket mode | — | Public HTTPS origin, e.g. `https://phoenix.example` |
+| `PHOENIX_LAUNCH_REDEEM_URL` | ticket mode | — | Private HTTPS Phoenix URL ending in `/api/internal/extension-launch/v1/redeem` |
+| `PHOENIX_LAUNCH_SECRET_FILE` | ticket mode | — | Path to this registration's receiver credential |
+| `PHOENIX_LAUNCH_SESSION_KEY_FILE` | ticket mode | — | Path to the dashboard cookie signing key shared by this registration's Kafka replicas |
 | `PHOENIX_IDENTITY_SECRET` | no | empty | HS256 secret (≥ 32 bytes) shared with the Phoenix extension gateway; verifies `X-Phoenix-Identity` on `/api/v1` and `/mcp`. Empty refuses that header. See [API & MCP](#api--mcp) |
 | `PHOENIX_EXTENSION_ID` | no | `kafka-phoenix-ext` | the `aud` the gateway must sign for: this extension's id in Phoenix's catalog |
 | `LOG_LEVEL` | no | `info` | slog level |
@@ -298,7 +304,7 @@ Remove any old `KAFKA_BROKERS` entry, including one injected through `envFrom`;
 it cannot coexist with `KAFKA_CLUSTERS`. Keep pod liveness/readiness probes on
 `/kafka/health/live` (Phoenix chart: `readinessPath: /health/live`) so one
 Kafka outage does not remove the cached dashboard from the Service.
-Set `UI_TOKEN` through a Secret reference on the extension. The current Phoenix
+For the existing Ingress-authenticated launch, set `UI_TOKEN` through a Secret reference on the extension. This Phoenix
 chart rejects the retired `extensions[].uiToken` field and redirects the browser
 to the dashboard without credentials. An iframe needs an existing Kafka session
 or a request authenticated by Kafka. Without `UI_TOKEN`, dashboards, legacy APIs, threshold forms,
@@ -431,6 +437,16 @@ stored rows**. Startup refuses a configuration that omits `default` while
 that scope still has state or thresholds, rather than silently disabling
 those settings. Fresh databases may use arbitrary valid cluster ids. Renaming
 a populated cluster is not an automatic operation; retain its existing id.
+
+## Phoenix dashboard tickets
+
+Deploy a receiver with ticket support before enabling `ticket-v1` for its registration in Phoenix. The registration needs a compatible Phoenix issuer and a TLS endpoint reachable from Kafka. Configure the six `PHOENIX_LAUNCH_*` settings above. Set `BASE_PATH` to the exact registered path, such as `/kafka`. The HTTPS ingress must preserve the public Host header. The receiver verifies the Phoenix service certificate using the system trust store. Mount a CA bundle and set `SSL_CERT_FILE` when using a private CA.
+
+Generate two independent 32-byte random keys, encode each using unpadded base64url, and mount them as Secret files. Register the receiver credential with Phoenix. Use the other key on every Kafka replica serving this registration. During a receiver credential rotation, register both verifiers in Phoenix until Kafka has rolled to the new secret. Rotating the dashboard signing key requires another launch for sessions signed with the old key.
+
+Phoenix submits a 60-second, single-use ticket to `POST <BASE_PATH>/session` from its top-level page. Kafka exchanges the ticket with Phoenix and redirects the iframe to the dashboard root. The five-minute, nonrenewable `kafka_dashboard_session` cookie authorizes the dashboard, cluster overview, wallboard, topic and broker pages. Threshold edits, JSON APIs, MCP and detailed health checks continue using their existing credentials. The receiver rejects legacy URL token handoffs in ticket mode. When a session expires or an exchange fails, reopen the dashboard from Phoenix.
+
+To roll back, configure working independent Ingress access and select `ingress` in both Phoenix and Kafka. No fallback occurs on a failed ticket exchange. For the wire format and rollout stages see [the shared launch-ticket contract](https://github.com/fiztoz/uptime-phoenix/issues/332).
 
 ## API & MCP
 

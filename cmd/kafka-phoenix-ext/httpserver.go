@@ -26,6 +26,7 @@ const (
 func newHTTPServer(cfg *config.Config, m *poller.Manager, st store.Store, log *slog.Logger) (*srvhttp.Server, error) {
 	deps := srvhttp.Deps{
 		BasePath:          cfg.BasePath,
+		Launch:            cfg.Launch,
 		UIToken:           cfg.UIToken,
 		UnsafeAllowNoAuth: cfg.UIUnsafeAllowNoAuth,
 		Version:           version,

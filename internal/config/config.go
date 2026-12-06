@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/caarlos0/env/v11"
+	"github.com/fiztoz/kafka-phoenix-ext/internal/launchticket"
 )
 
 // defaultClusterID is the implicit cluster when KAFKA_CLUSTERS is unset. It
@@ -76,6 +77,7 @@ type Config struct {
 	DatabaseDSN    string // MariaDB DSN or file:/data/kafka-phoenix-ext.db
 	DatabaseEngine string // mariadb | sqlite; inferred when empty
 	BasePath       string
+	Launch         *launchticket.Receiver
 	UIToken        string
 	// PhoenixIdentitySecret verifies the X-Phoenix-Identity JWT the Phoenix
 	// extension gateway signs per proxied request (HS256, >= 32 bytes). Empty
@@ -181,6 +183,14 @@ func Load() (*Config, error) {
 	}
 
 	cfg.BasePath = normalizeBasePath(raw.BasePath)
+	launch, err := launchticket.FromEnv(raw.BasePath, "kafka_dashboard_session")
+	if err != nil {
+		return nil, err
+	}
+	if launch != nil && cfg.UIUnsafeAllowNoAuth {
+		return nil, fmt.Errorf("ticket-v1 requires authenticated dashboard access")
+	}
+	cfg.Launch = launch
 
 	if cfg.PhoenixIdentitySecret != "" && len(cfg.PhoenixIdentitySecret) < 32 {
 		return nil, fmt.Errorf("config: PHOENIX_IDENTITY_SECRET must be at least 32 bytes")
