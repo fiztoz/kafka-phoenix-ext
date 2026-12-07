@@ -354,8 +354,9 @@ func TestUIAuthTokenHandOff(t *testing.T) {
 		t.Fatalf("no cred: %d", w.Code)
 	}
 
-	// Phoenix /frame hands off ?ui_token= → 200 + session cookie.
-	w = do(t, srv.Handler(), http.MethodGet, "/kafka/?ui_token=s3cret", nil, nil)
+	// The ingress forwards its credential in a header on the clean dashboard URL.
+	w = do(t, srv.Handler(), http.MethodGet, "/kafka/?view=compact",
+		map[string]string{"Authorization": "Bearer " + srv.deps.UIToken}, nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("hand-off: %d", w.Code)
 	}
@@ -397,8 +398,8 @@ func TestUIAuthTokenHandOff(t *testing.T) {
 		t.Fatalf("tampered cookie: %d", w.Code)
 	}
 
-	// Wrong token → 401.
-	w = do(t, srv.Handler(), http.MethodGet, "/kafka/?ui_token=wrong", nil, nil)
+	// Wrong bearer → 401.
+	w = do(t, srv.Handler(), http.MethodGet, "/kafka/", map[string]string{"Authorization": "Bearer wrong"}, nil)
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong token: %d", w.Code)
 	}

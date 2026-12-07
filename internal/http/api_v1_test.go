@@ -440,12 +440,11 @@ func TestV1UITokenAuth(t *testing.T) {
 	expectStatus(t, do(t, h, http.MethodGet, "/kafka/api/v1/whoami", nil, nil),
 		http.StatusUnauthorized, "ui token missing")
 
-	// Query credentials are a dashboard hand-off affordance only; the
-	// versioned API accepts headers, never URLs.
+	// Reject credentials in URLs before entering versioned API auth.
 	expectStatus(t, do(t, h, http.MethodGet, "/kafka/api/v1/whoami?ui_token="+v1UIToken, nil, nil),
-		http.StatusUnauthorized, "ui token in query")
+		http.StatusBadRequest, "ui token in query")
 	expectStatus(t, do(t, h, http.MethodGet, "/kafka/api/v1/clusters?ui_token="+v1UIToken, nil, nil),
-		http.StatusUnauthorized, "ui token in query on clusters")
+		http.StatusBadRequest, "ui token in query on clusters")
 }
 
 // TestV1SessionCookieFromHandOff: the session cookie the dashboard hand-off
@@ -455,7 +454,7 @@ func TestV1SessionCookieFromHandOff(t *testing.T) {
 	srv, _, _ := newV1(t, v1UIToken, "")
 	h := srv.Handler()
 
-	w := do(t, h, http.MethodGet, "/kafka/?ui_token="+v1UIToken, nil, nil)
+	w := do(t, h, http.MethodGet, "/kafka/", bearerHeader(v1UIToken), nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("hand-off: %d", w.Code)
 	}
