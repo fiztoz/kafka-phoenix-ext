@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -172,10 +173,12 @@ func (s *Server) Handler() http.Handler {
 		s.register(mux, "/")
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.deps.Launch != nil && r.URL.Query().Has("ui_token") {
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Referrer-Policy", "no-referrer")
-			http.Error(w, "Open this dashboard again from Phoenix.", http.StatusBadRequest)
+		// Reject credentials before ServeMux can copy a query into a redirect.
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || q.Has("ui_token") || q.Has("ticket") {
+			s.securityHeaders(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "Invalid URL. Open the dashboard from Phoenix or your authenticated ingress.", http.StatusBadRequest)
+			})(w, r)
 			return
 		}
 		if r.Body != nil {
@@ -349,12 +352,9 @@ func writeRequestTooLarge(w http.ResponseWriter, r *http.Request) {
 // A missing UI_TOKEN fails closed unless loopback development mode is enabled.
 // Aggregate health stays open so Phoenix monitors can read coarse status.
 //
-// Credential hand-off: a valid Authorization: Bearer or legacy ui_token
-// parameter is exchanged for a session
-// cookie, because the extension's own links and form posts cannot carry the
-// token forward. The iframe embedding Phoenix is same-host, so the cookie is
-// first-party; SameSite=Lax keeps cross-site top-level POSTs from replaying
-// it.
+// A valid Authorization: Bearer header can establish a UI session cookie
+// for subsequent navigation. Reusable UI credentials are never accepted in
+// a URL or form; the Phoenix ticket exchange is a separate handler.
 func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		want := s.deps.UIToken
@@ -379,9 +379,6 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		got := bearerToken(r)
-		if got == "" {
-			got = r.URL.Query().Get("ui_token")
-		}
 		if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
 			if strings.Contains(r.URL.Path, "/api/") ||
 				strings.Contains(r.Header.Get("Accept"), "application/json") {

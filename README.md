@@ -307,7 +307,15 @@ Kafka outage does not remove the cached dashboard from the Service.
 For the existing Ingress-authenticated launch, set `UI_TOKEN` through a Secret reference on the extension. This Phoenix
 chart rejects the retired `extensions[].uiToken` field and redirects the browser
 to the dashboard without credentials. An iframe needs an existing Kafka session
-or a request authenticated by Kafka. Without `UI_TOKEN`, dashboards, legacy APIs, threshold forms,
+or an ingress that authenticates the browser and forwards `Authorization: Bearer …`
+from a server-side Secret. Never expose that header value to the browser. Bookmarks
+or old Phoenix instances that append `ui_token` must migrate to a clean URL and
+independent ingress authentication, or upgrade both sides and enable `ticket-v1`.
+Reusable credentials in URLs or form bodies are not supported; a credential in
+the query receives `400` without a redirect or session. Rotate any reusable
+credential that was previously put in a URL.
+
+Without `UI_TOKEN`, dashboards, legacy APIs, threshold forms,
 and per-topic probes return `503` unless loopback development mode is explicitly
 enabled. Aggregate probes remain unauthenticated and return only coarse status;
 restrict their exposure with your Ingress/firewall policy as needed.
