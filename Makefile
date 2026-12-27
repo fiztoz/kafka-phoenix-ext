@@ -20,7 +20,11 @@ fmt:
 	gofmt -w .
 
 lint: vet
-	@command -v golangci-lint >/dev/null 2>&1 && golangci-lint run ./... || echo "golangci-lint not installed; go vet passed"
+	@if command -v golangci-lint >/dev/null 2>&1; then \
+		golangci-lint run ./...; \
+	else \
+		echo "golangci-lint not installed; go vet passed"; \
+	fi
 
 docker:
 	docker build --build-arg VERSION=$(TAG) -t $(IMAGE):$(TAG) .

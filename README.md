@@ -6,7 +6,7 @@ own image. Mirrors the [`ecs-phoenix-ext`](https://github.com/fiztoz/ecs-phoenix
 architecture (poller + MariaDB/SQLite store + iframe dashboard + monitor health
 endpoints).
 
-- Go 1.27, `CGO_ENABLED=0`, stdlib `net/http`, server-rendered templates.
+- Go 1.27.5+, `CGO_ENABLED=0`, stdlib `net/http`, server-rendered templates.
 - **Polls several Kafka clusters from one process** (`KAFKA_CLUSTERS`), each
   with its own brokers, credentials, topic filter, thresholds, hysteresis and
   growth window. See [Multiple clusters](#multiple-clusters).
