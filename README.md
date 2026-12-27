@@ -186,10 +186,7 @@ For each Kafka cluster:
 
 Use a binary or image built from a revision containing multi-cluster support
 and the fail-closed authentication policy described here. For Kubernetes,
-build and publish that image to a registry the cluster can pull from, then
-set the image reference in the Deployment or Helm values. The old `v0.3.0`
-image example (`:0.3.0`) does not include this policy. These instructions do
-not indicate that a new release image has been published.
+use `ghcr.io/fiztoz/kafka-phoenix-ext:0.4.0` in the Deployment or Helm values.
 Use one extension replica with its dedicated database; see [Database](#database)
 for MariaDB provisioning. SQLite is suitable for the local example below.
 
@@ -486,9 +483,9 @@ Resolved per request, in that order:
    legacy dashboard/API writes too, so never proxy that mode to remote callers.
 
 A missing or insufficient scope is `403` `missing scope: <scope>`. Query
-parameters (`?ui_token=…`) remain accepted on UI-authenticated routes for
-compatibility with older Phoenix installations. The `/api/v1` and `/mcp`
-endpoints reject query authentication. If only `PHOENIX_IDENTITY_SECRET` is set, direct
+parameters (`?ui_token=…`) are rejected on all routes: a credential in the
+query receives `400` without a redirect or session. Use an `Authorization: Bearer`
+header or a session cookie. If only `PHOENIX_IDENTITY_SECRET` is set, direct
 calls that do not come through the gateway are refused.
 
 The identity token is a compact HS256 JWT that the gateway signs per request:
